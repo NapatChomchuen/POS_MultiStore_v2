@@ -5,9 +5,15 @@
  *  so the v1 project and the v1 app keep working untouched. See
  *  README_v2.md for the step-by-step switch-over.
  *
+ *  ENVIRONMENTS (see RELEASE.md): the SAME file runs in two Apps Script projects.
+ *   - production = project "POS v2" (PROD_SCRIPT_ID below) -> the real sheet.
+ *   - staging    = any other project -> the sheet named in Project Settings >
+ *     Script Properties > SS_ID. It refuses to start without it, and refuses
+ *     the real sheet's id, so a test can never write into the shop's data.
+ *
  *  V2 QUICK START (existing spreadsheet):
  *  1. script.google.com > New project, paste this whole file.
- *  2. Set SS_ID below (a COPY of the sheet while testing, the real one after).
+ *  2. Staging only: Project Settings > Script Properties > add SS_ID = the copy's id.
  *  3. Run `setupV2` once (adds the new columns/tabs, backfills DailyStats,
  *     installs the nightly/hourly triggers, prints the LineJs secret).
  *  4. Deploy > New deployment > Web app, Execute as: Me, Access: Anyone.
@@ -52,7 +58,10 @@
 //   - while testing: the ID of a COPY of POS_MultiStore_Database
 //     (File > Make a copy, then take the ID from the copy's URL)
 //   - when switching over for real: the real one, 1S2AXBIOSbLNGOUU3kD23H6j-ZP0ttsou8kDkSOkuFcA
-const SS_ID = '1S2AXBIOSbLNGOUU3kD23H6j-ZP0ttsou8kDkSOkuFcA'; // REAL: POS_MultiStore_Database (switched from the test copy 2026-11-14)
+// Production is recognised by the Apps Script project's own id, so the code is
+// byte-identical in both environments and nothing has to be edited per release.
+const PROD_SCRIPT_ID = '1XO1ETl3Wuvm12cz6_teQUPJjxIReRzq-UiHv1SvCNHyUCSWPMYFcmI07'; // project "POS v2"
+const PROD_SS_ID = '1S2AXBIOSbLNGOUU3kD23H6j-ZP0ttsou8kDkSOkuFcA';               // POS_MultiStore_Database (real)
 
 const SHEET_STORES = 'Stores';
 const SHEET_USERS = 'Users';
@@ -76,17 +85,33 @@ const ORDERS_HEADERS = [
   'after_hours',     // TRUE = saved while the shop was closed (StoreHours / StoreHolidays)
   'outsourced',      // items bought from another shop because stock ran out (text)
   'stock_json',      // [{item_id, qty}] packs actually deducted — restored exactly on void
+  'courier_client_id', // app user who delivered it (courier = that user's courier name)
 ];
 
 // status values written into the Orders_* sheets
 const ORDER_STATUS_SAVED = 'บันทึกแล้ว';
 const ORDER_STATUS_VOID = 'ยกเลิก';
 
+function isProd_() {
+  try { return ScriptApp.getScriptId() === PROD_SCRIPT_ID; } catch (e) { return false; }
+}
+
+function envName_() {
+  return isProd_() ? 'production' : 'staging';
+}
+
+/** Which spreadsheet this project works on. Staging must name its own copy in
+ *  Script Properties and can never be pointed at the real sheet. */
+function sheetId_() {
+  const fromProps = String(PropertiesService.getScriptProperties().getProperty('SS_ID') || '').trim();
+  if (isProd_()) return fromProps || PROD_SS_ID;
+  if (!fromProps) throw new Error('staging: ยังไม่ได้ตั้ง SS_ID ใน Project Settings > Script Properties');
+  if (fromProps === PROD_SS_ID) throw new Error('staging ห้ามใช้ Sheet จริง — ตั้ง SS_ID เป็นสำเนาทดสอบ');
+  return fromProps;
+}
+
 function getSS_() {
-  if (SS_ID.indexOf('PASTE_') === 0) {
-    throw new Error('ยังไม่ได้ใส่ SS_ID ที่บรรทัดบนสุดของ Code.gs');
-  }
-  return SpreadsheetApp.openById(SS_ID);
+  return SpreadsheetApp.openById(sheetId_());
 }
 
 /** ================== ONE-TIME SETUP ================== */
@@ -561,7 +586,15 @@ const SHEET_ERRORS = 'ErrorLog';
 const SHEET_LINEJS_CMDS = 'LineJsCommands';
 
 const MOVES_HEADERS = ['timestamp', 'store_id', 'item_id', 'item_name', 'change', 'balance_after', 'type', 'ref', 'user_name', 'note', 'total_price', 'unit_cost'];
-const DAMAGED_HEADERS = ['damage_id', 'timestamp', 'store_id', 'item_id', 'item_name', 'qty', 'reason', 'note', 'cost_loss', 'stock_deducted', 'stock_item_id', 'user_name', 'status'];
+const DAMAGED_HEADERS = ['damage_id', 'timestamp', 'store_id', 'item_id', 'item_name', 'qty', 'reason', 'note', 'cost_loss', 'stock_deducted', 'stock_item_id', 'user_name', 'status',
+  // staff reports (rider app): one report = one row per item, sharing report_id;
+  // the photo (data: URI) is stored on the report's first row only
+  'report_id', 'client_id', 'photo', 'approved_by', 'approved_at'];
+// Damaged.status values. ORDER_STATUS_SAVED ('บันทึกแล้ว') = confirmed (stock deducted);
+// ORDER_STATUS_VOID ('ยกเลิก') = cancelled after confirming (stock given back).
+const DAMAGE_PENDING = 'รอตรวจ';      // reported by staff, waiting for the owner — no stock change yet
+const DAMAGE_REJECTED = 'ไม่อนุมัติ'; // owner rejected a staff report — never touched stock
+const DAMAGE_REPORT_DAYS = 30;        // how far back the rider app's damage report list goes
 const HOURS_HEADERS = ['store_id', 'day', 'open_time', 'close_time', 'closed'];
 const HOLIDAYS_HEADERS = ['date', 'store_id', 'note'];
 const DAILY_HEADERS = ['date', 'store_id', 'dim', 'key', 'label', 'orders', 'qty', 'revenue', 'cost', 'revenue_costed', 'after_hours', 'outsourced', 'voided'];
@@ -594,14 +627,19 @@ function setupV2() {
   ['stock_item_id', 'stock_per_unit', 'stock_qty', 'low_stock_alert'].forEach(h => addColumnIfMissing_(inv, h));
   linkPackItems_(inv);
 
+  // courier_name: what this app user is called as a courier (e.g. "F เอง" -> "เอฟ"),
+  // so old orders under the old courier names and new ones add up together.
+  // Blank = use the user's own name.
+  addColumnIfMissing_(ss.getSheetByName(SHEET_USERS), 'courier_name');
+
   ss.getSheets().forEach(sh => {
     if (sh.getName().indexOf(ORDERS_PREFIX) === 0) {
-      ['after_hours', 'outsourced', 'stock_json'].forEach(h => addColumnIfMissing_(sh, h));
+      ['after_hours', 'outsourced', 'stock_json', 'courier_client_id'].forEach(h => addColumnIfMissing_(sh, h));
     }
   });
 
   ensureTextSheet_(ss, SHEET_MOVES, MOVES_HEADERS, ['timestamp', 'store_id', 'item_id', 'type', 'ref']);
-  ensureTextSheet_(ss, SHEET_DAMAGED, DAMAGED_HEADERS, ['damage_id', 'timestamp', 'store_id', 'item_id', 'stock_item_id']);
+  ensureDamagedSheet_(ss);
   ensureTextSheet_(ss, SHEET_DAILY, DAILY_HEADERS, ['date', 'store_id', 'dim', 'key', 'label']);
   ensureTextSheet_(ss, SHEET_ERRORS, ERRORS_HEADERS, ['timestamp']);
   ensureTextSheet_(ss, SHEET_LINEJS_CMDS, LINEJS_CMD_HEADERS, ['cmd_id', 'created_at', 'done_at']);
@@ -817,6 +855,7 @@ function logError_(where, err, extra) {
 
 /** Emails the owner, at most once per `minGapMs` for the same `throttleKey`. */
 function sendAlert_(subject, body, throttleKey, minGapMs) {
+  if (!isProd_()) return; // staging errors are expected while testing: no email
   try {
     const props = PropertiesService.getScriptProperties();
     const last = Number(props.getProperty(throttleKey) || 0);
@@ -1230,6 +1269,18 @@ function submitOrderV2_(ss, body) {
     let afterHours = false;
     try { afterHours = !storeOpenState_(readHours_(ss), body.store_id, now).open; } catch (err) { logError_('submitOrder/hours', err); }
 
+    // The courier is the app user saving the order. Only Owner/Admin may record
+    // an order for someone else (courier_client_id); what the phone sends as
+    // `courier` is ignored, so a rider can never credit an order to anyone else.
+    const saver = findUser_(ss, body.client_id);
+    let courierUser = saver;
+    if (saver && isOwner_(saver) && body.courier_client_id && String(body.courier_client_id) !== String(saver.client_id)) {
+      courierUser = findUser_(ss, body.courier_client_id);
+      if (!courierUser) return { ok: false, error: 'ไม่พบผู้ใช้ที่เลือกเป็นคนส่ง' };
+    }
+    const courierName = courierUser ? courierNameOf_(courierUser) : String(body.courier || '').trim();
+    const courierClientId = courierUser ? String(courierUser.client_id) : '';
+
     const customerFields = upsertCustomerIfNeeded_(ss, body);
     const dedList = Object.keys(plan.ded).map(k => ({ item_id: k, qty: plan.ded[k] }));
     const timestamp = nowIso_();
@@ -1239,11 +1290,12 @@ function submitOrderV2_(ss, body) {
       timestamp: timestamp,
       store_id: body.store_id,
       client_id: body.client_id,
-      user_name: body.user_name || '',
+      user_name: saver ? saver.name : (body.user_name || ''),
       items_json: JSON.stringify(itemsWithTotals),
       item_summary: summary,
       total: total,
-      courier: body.courier || '',
+      courier: courierName,
+      courier_client_id: courierClientId,
       status: ORDER_STATUS_SAVED,
       commission_paid: '',
       client_uid: body.client_uid || '',
@@ -1268,7 +1320,7 @@ function submitOrderV2_(ss, body) {
     }
 
     try {
-      const o = orderForStats_({ timestamp: timestamp, store_id: body.store_id, courier: body.courier, items_json: JSON.stringify(itemsWithTotals), after_hours: afterHours, outsourced: outsourcedText }, body.store_id);
+      const o = orderForStats_({ timestamp: timestamp, store_id: body.store_id, courier: courierName, items_json: JSON.stringify(itemsWithTotals), after_hours: afterHours, outsourced: outsourcedText }, body.store_id);
       o.date = t.ymd;
       o.hour = t.hour;
       upsertDaily_(ss, statDeltasForOrder_(o, costMap_(inv.rows), 1, false));
@@ -1276,10 +1328,12 @@ function submitOrderV2_(ss, body) {
       logError_('submitOrder/stats', err, { order_id: orderId });
     }
     invalidateDashboard_();
+    CacheService.getScriptCache().remove('earnings'); // the courier's unpaid total just changed
 
     return {
       ok: true, order_id: orderId, total: total, timestamp: timestamp, summary: summary,
       customer_name: customerFields.customer_name,
+      courier: courierName,
       after_hours: afterHours,
       outsourced_items: itemsWithTotals.filter(it => it.outsourced).map(it => `${it.item_name} x${it.qty}`),
       stock_after: stockAfter,
@@ -1337,6 +1391,7 @@ function voidOrderV2_(ss, body) {
       logError_('voidOrder/stats', err, { order_id: body.order_id });
     }
     invalidateDashboard_();
+    CacheService.getScriptCache().remove('earnings');
     return { ok: true };
   });
 }
@@ -1346,13 +1401,15 @@ function voidOrderV2_(ss, body) {
  *  orders are ever archived, so every unpaid order is still in Orders_shop_a. */
 const DEFAULT_COURIER_COMMISSION_RATE = 0.8;
 
-function computeCourierEarnings_(ss) {
+/** Every unpaid, non-voided shop_a order, with its commission worked out line by
+ *  line. The totals (computeCourierEarnings_) and the ⓘ breakdown
+ *  (getCourierEarningDetail_) both come from here, so they can never disagree. */
+function unpaidCommissionOrders_(ss) {
   const ordersSh = ss.getSheetByName(ORDERS_PREFIX + 'shop_a');
-  if (!ordersSh) return [];
-  const commissionRate = getSettingNumber_(ss, 'courier_commission_rate', DEFAULT_COURIER_COMMISSION_RATE);
+  if (!ordersSh) return { rate: 0, orders: [] };
+  const rate = getSettingNumber_(ss, 'courier_commission_rate', DEFAULT_COURIER_COMMISSION_RATE);
   const costById = costMap_(sheetToObjects_(ss.getSheetByName(SHEET_INVENTORY)));
-  const totals = {};
-
+  const out = [];
   sheetToObjects_(ordersSh).forEach(order => {
     if (isTrue_(order.commission_paid)) return;
     if (String(order.status || '').trim() === ORDER_STATUS_VOID) return;
@@ -1360,25 +1417,100 @@ function computeCourierEarnings_(ss) {
     if (!courier) return;
     let items;
     try { items = JSON.parse(order.items_json || '[]'); } catch (err) { return; }
-    let orderCommission = 0;
-    items.forEach(it => {
-      if (it.outsourced) return; // bought from another shop: no margin to share
-      const cost = costById[String(it.item_id)];
-      if (cost === undefined) return;
+    let commission = 0;
+    const lines = items.map(it => {
       const qty = Number(it.qty || 0);
       const lineTotal = it.line_total !== undefined ? Number(it.line_total) : Number(it.price || 0) * qty;
-      orderCommission += (lineTotal - cost * qty) * commissionRate;
+      const cost = costById[String(it.item_id)];
+      const line = { item_name: it.item_name, qty: qty, line_total: round2_(lineTotal), cost: null, margin: null, commission: 0, skipped: null };
+      if (it.outsourced) { line.skipped = 'outsourced'; return line; } // bought from another shop: no margin to share
+      if (cost === undefined) { line.skipped = 'no_cost'; return line; } // unknown cost: left out, not counted as 0 cost
+      line.cost = round2_(cost * qty);
+      line.margin = round2_(lineTotal - cost * qty);
+      const c = (lineTotal - cost * qty) * rate;
+      line.commission = round2_(c);
+      commission += c;
+      return line;
     });
-    totals[courier] = (totals[courier] || 0) + orderCommission;
+    out.push({
+      courier: courier, courier_client_id: String(order.courier_client_id || ''),
+      order_id: String(order.order_id), timestamp: formatTimestamp_(order.timestamp),
+      customer_name: String(order.customer_name || ''), total: Number(order.total || 0),
+      commission: commission, lines: lines,
+    });
   });
+  return { rate: rate, orders: out };
+}
 
+function computeCourierEarnings_(ss) {
+  const totals = {};
+  unpaidCommissionOrders_(ss).orders.forEach(o => (totals[o.courier] = (totals[o.courier] || 0) + o.commission));
   return Object.keys(totals)
     .map(name => ({ courier: name, total: Number(totals[name].toFixed(2)) }))
     .sort((a, b) => b.total - a.total);
 }
 
-/** Single setValues over the whole column (it used to write one cell at a time). */
+/** The name a user is credited under as a courier: Users.courier_name, else their name. */
+function courierNameOf_(user) {
+  return String((user && (String(user.courier_name || '').trim() || user.name)) || '').trim();
+}
+
+/** Owner/Admin see every courier; anyone else only the courier they are. */
+function earningsFor_(ss, clientId) {
+  const user = findUser_(ss, clientId);
+  if (!user) return [];
+  const all = earningsCached_(ss);
+  if (isOwner_(user)) return all;
+  const me = courierNameOf_(user);
+  return all.filter(e => e.courier === me);
+}
+
+/** ⓘ breakdown for one courier: which unpaid orders, and how much each paid. */
+function getCourierEarningDetail_(ss, p) {
+  const user = findUser_(ss, p.client_id);
+  if (!user) return { ok: false, error: 'ไม่พบผู้ใช้' };
+  const courier = String(p.courier || '').trim();
+  if (!isOwner_(user) && courier !== courierNameOf_(user)) {
+    return { ok: false, error: 'ดูได้เฉพาะค่าส่งของตัวเอง' };
+  }
+  const data = unpaidCommissionOrders_(ss);
+  const orders = data.orders.filter(o => o.courier === courier).reverse(); // newest first
+  const total = orders.reduce((s, o) => s + o.commission, 0);
+  return {
+    ok: true, courier: courier, rate: data.rate, total: Number(total.toFixed(2)), count: orders.length,
+    orders: orders.map(o => ({
+      order_id: o.order_id, timestamp: o.timestamp, customer_name: o.customer_name,
+      total: o.total, commission: round2_(o.commission), lines: o.lines,
+    })),
+  };
+}
+
+/** Courier names an Owner/Admin can record an order for (one entry per courier
+ *  name, so a person with two phones appears once). No photos, no permissions. */
+function courierChoices_(ss) {
+  const sh = ss.getSheetByName(SHEET_USERS);
+  if (!sh || sh.getLastRow() < 2) return [];
+  const headers = headersOf_(sh);
+  const col = (n) => headers.indexOf(n);
+  const n = sh.getLastRow() - 1;
+  const read = (name) => (col(name) > -1 ? sh.getRange(2, col(name) + 1, n, 1).getValues().map(r => r[0]) : new Array(n).fill(''));
+  const ids = read('client_id'), names = read('name'), cnames = read('courier_name');
+  const seen = {};
+  const out = [];
+  ids.forEach((id, i) => {
+    if (!String(id || '').trim()) return;
+    const courier = String(cnames[i] || '').trim() || String(names[i] || '').trim();
+    if (!courier || seen[courier]) return;
+    seen[courier] = true;
+    out.push({ client_id: String(id), courier: courier });
+  });
+  return out.sort((a, b) => a.courier.localeCompare(b.courier, 'th'));
+}
+
+/** Single setValues over the whole column (it used to write one cell at a time).
+ *  Owner/Admin only: marking a courier as paid is the owner's call. */
 function resetCourierEarnings_(ss, body) {
+  if (!isOwner_(findUser_(ss, body.client_id))) return { ok: false, not_owner: true, error: 'เฉพาะเจ้าของร้านเท่านั้นที่กดจ่ายค่าส่งได้' };
   return withLock_(() => {
     const sh = ss.getSheetByName(ORDERS_PREFIX + 'shop_a');
     if (!sh) return { ok: false, error: 'ยังไม่มีออเดอร์ของร้านนี้' };
@@ -1514,10 +1646,14 @@ function buildBootstrap_(ss, clientId) {
   try { hours = readHours_(ss); } catch (err) { logError_('bootstrap/hours', err); }
   hours.holidays = hours.holidays.filter(h => h.date >= ymdOffset_(-1));
 
+  const user = clientId ? findUser_(ss, clientId) : null;
   return {
-    user: clientId ? findUser_(ss, clientId) : null,
+    user: user,
+    my_courier: user ? courierNameOf_(user) : '',
+    // Owner/Admin may record an order for another courier; nobody else gets the list
+    courier_choices: isOwner_(user) ? courierChoices_(ss) : [],
     stores: sheetToObjects_(ss.getSheetByName(SHEET_STORES)).filter(s => isTrue_(s.active)),
-    couriers: sheetToObjects_(ss.getSheetByName(SHEET_COURIERS)).filter(c => isTrue_(c.active)),
+    couriers: sheetToObjects_(ss.getSheetByName(SHEET_COURIERS)).filter(c => isTrue_(c.active)), // legacy, unused by v2 app
     inventory: inventory,
     customers: customersSh ? sheetToObjects_(customersSh) : [],
     hours: hours,
@@ -1575,6 +1711,9 @@ function buildDashboard_(ss) {
     damage_id: String(r.damage_id), timestamp: formatTimestamp_(r.timestamp), store_id: String(r.store_id),
     item_id: String(r.item_id), item_name: r.item_name, qty: Number(r.qty || 0), reason: r.reason, note: r.note,
     cost_loss: r.cost_loss === '' ? null : Number(r.cost_loss), user_name: r.user_name, status: String(r.status || ''),
+    // photos stay out of this payload (tens of KB each); the dashboard asks for one on tap
+    report_id: String(r.report_id || ''), has_photo: !!String(r.photo || ''),
+    approved_by: String(r.approved_by || ''), approved_at: formatTimestamp_(r.approved_at),
   }));
 
   const cmds = readTail_(ss.getSheetByName(SHEET_LINEJS_CMDS), 15).reverse().map(r => ({
@@ -1594,6 +1733,7 @@ function buildDashboard_(ss) {
   const props = PropertiesService.getScriptProperties();
   return {
     generated_at: nowIso_(),
+    env: envName_(),
     today: t.ymd,
     stores: stores,
     hours: hours.hours,
@@ -1745,6 +1885,44 @@ function saveItemSettings_(ss, body) {
   });
 }
 
+/** ================== DAMAGED GOODS ==================
+ *  Owner entries (dashboard) are confirmed at once. Staff reports (rider app)
+ *  arrive as DAMAGE_PENDING and touch stock only when the owner approves them. */
+function ensureDamagedSheet_(ss) {
+  const sh = ensureTextSheet_(ss, SHEET_DAMAGED, DAMAGED_HEADERS, ['damage_id', 'timestamp', 'store_id', 'item_id', 'stock_item_id', 'report_id', 'approved_at']);
+  const have = headersOf_(sh);
+  DAMAGED_HEADERS.forEach(h => { if (have.indexOf(h) === -1) addColumnIfMissing_(sh, h); });
+  return sh;
+}
+
+/** Several reasons can be ticked; they are stored as one text, e.g.
+ *  "แตก / รั่ว, บุบ / ฉลากเสีย". Accepts `reasons` (array) or `reason` (text). */
+function damageReasonText_(body) {
+  const list = Array.isArray(body.reasons) ? body.reasons : [body.reason];
+  const seen = {};
+  return list.map(r => String(r || '').trim()).filter(r => r && !seen[r] && (seen[r] = true)).join(', ').slice(0, 200);
+}
+
+function damageCost_(item, qty) {
+  return item.cost_price === '' || item.cost_price === null || item.cost_price === undefined || isNaN(Number(item.cost_price))
+    ? '' : round2_(Number(item.cost_price) * qty);
+}
+
+/** Takes damaged packs off stock (never below 0). Returns what was taken. */
+function deductDamageStock_(ss, inv, item, qty, ref, userName, reason) {
+  const key = stockKey_(inv, item);
+  const s = inv.byId[key];
+  let deducted = 0;
+  if (isTracked_(s)) {
+    const before = Number(s.stock_qty);
+    deducted = Math.min(before, qty * perUnit_(item));
+    const after = round2_(before - deducted);
+    setStockCell_(inv, key, after);
+    appendMoves_(ss, [{ timestamp: nowIso_(), store_id: s.store_id, item_id: key, item_name: s.item_name, change: -deducted, balance_after: after, type: 'เสียหาย', ref: ref, user_name: userName, note: String(reason || '') }]);
+  }
+  return { key: key, deducted: deducted };
+}
+
 function recordDamage_(ss, body, user) {
   return withLock_(() => {
     const inv = readInventory_(ss);
@@ -1752,27 +1930,128 @@ function recordDamage_(ss, body, user) {
     if (!item) return { ok: false, error: 'ไม่พบสินค้า' };
     const qty = Number(body.qty);
     if (!(qty > 0)) return { ok: false, error: 'จำนวนต้องมากกว่า 0' };
-    const key = stockKey_(inv, item);
-    const s = inv.byId[key];
-    const ts = nowIso_();
     const damageId = 'DMG-' + new Date().getTime();
-    let deducted = 0;
-    if (isTracked_(s)) {
-      const before = Number(s.stock_qty);
-      deducted = Math.min(before, qty * perUnit_(item));
-      const after = round2_(before - deducted);
-      setStockCell_(inv, key, after);
-      appendMoves_(ss, [{ timestamp: ts, store_id: s.store_id, item_id: key, item_name: s.item_name, change: -deducted, balance_after: after, type: 'เสียหาย', ref: damageId, user_name: user.name, note: String(body.reason || '') }]);
-    }
-    const cost = item.cost_price === '' || item.cost_price === null || isNaN(Number(item.cost_price)) ? '' : round2_(Number(item.cost_price) * qty);
-    const sh = ensureTextSheet_(ss, SHEET_DAMAGED, DAMAGED_HEADERS, ['damage_id', 'timestamp', 'store_id', 'item_id', 'stock_item_id']);
-    appendObjects_(sh, [{
-      damage_id: damageId, timestamp: ts, store_id: String(item.store_id), item_id: String(item.item_id),
-      item_name: item.item_name, qty: qty, reason: String(body.reason || ''), note: String(body.note || ''),
-      cost_loss: cost, stock_deducted: deducted, stock_item_id: key, user_name: user.name, status: ORDER_STATUS_SAVED,
+    const taken = deductDamageStock_(ss, inv, item, qty, damageId, user.name, damageReasonText_(body));
+    appendObjects_(ensureDamagedSheet_(ss), [{
+      damage_id: damageId, timestamp: nowIso_(), store_id: String(item.store_id), item_id: String(item.item_id),
+      item_name: item.item_name, qty: qty, reason: damageReasonText_(body), note: String(body.note || ''),
+      cost_loss: damageCost_(item, qty), stock_deducted: taken.deducted, stock_item_id: taken.key, user_name: user.name,
+      status: ORDER_STATUS_SAVED, client_id: String(body.client_id || ''), approved_by: user.name, approved_at: nowIso_(),
     }]);
     invalidateDashboard_();
     return { ok: true, damage_id: damageId };
+  });
+}
+
+/** Rider app: any registered user can report damaged goods for one store, several
+ *  items at once, with an optional photo. Nothing happens to stock until the owner
+ *  approves each line in the dashboard. Retry-safe through client_uid. */
+function reportDamage_(ss, body) {
+  const user = findUser_(ss, body.client_id);
+  if (!user) return { ok: false, error: 'ไม่พบผู้ใช้ — กรอกชื่อในแอปก่อน' };
+  const items = (Array.isArray(body.items) ? body.items : [])
+    .map(it => ({ item_id: String(it.item_id || ''), qty: Number(it.qty) }))
+    .filter(it => it.item_id && it.qty > 0);
+  if (!items.length) return { ok: false, error: 'เลือกสินค้าที่เสียหายอย่างน้อย 1 รายการ' };
+  const reason = damageReasonText_(body);
+  if (!reason) return { ok: false, error: 'เลือกสาเหตุก่อน' };
+  let photo = '';
+  if (body.photo_base64) {
+    photo = buildAvatarDataUri_(body.photo_base64, body.photo_mime);
+    if (photo.length > 49000) return { ok: false, error: 'รูปใหญ่เกินไป ลองถ่ายใหม่' }; // one sheet cell holds ~50,000 characters
+  }
+
+  return idempotent_(body.client_uid, () => withLock_(() => {
+    const inv = readInventory_(ss);
+    for (let i = 0; i < items.length; i++) {
+      const row = inv.byId[items[i].item_id];
+      if (!row || String(row.store_id) !== String(body.store_id)) return { ok: false, error: 'ไม่พบสินค้าในร้านนี้: ' + items[i].item_id };
+    }
+    const ts = nowIso_();
+    const base = new Date().getTime();
+    const reportId = 'DRP-' + base;
+    appendObjects_(ensureDamagedSheet_(ss), items.map((it, i) => {
+      const row = inv.byId[it.item_id];
+      return {
+        damage_id: 'DMG-' + base + '-' + (i + 1), timestamp: ts, store_id: String(body.store_id), item_id: it.item_id,
+        item_name: row.item_name, qty: it.qty, reason: reason, note: String(body.note || '').slice(0, 500),
+        cost_loss: damageCost_(row, it.qty), stock_deducted: 0, stock_item_id: stockKey_(inv, row),
+        user_name: user.name, status: DAMAGE_PENDING, report_id: reportId, client_id: String(body.client_id),
+        photo: i === 0 ? photo : '',
+      };
+    }));
+    invalidateDashboard_();
+    return { ok: true, report_id: reportId, count: items.length, timestamp: ts };
+  }));
+}
+
+/** Rider app list: last DAMAGE_REPORT_DAYS days of one store, newest first.
+ *  Cost is the owner's business and photos are fetched one at a time on tap,
+ *  so neither is in here. */
+function getDamageReports_(ss, p) {
+  const user = findUser_(ss, p.client_id);
+  if (!user) return { ok: false, error: 'ไม่พบผู้ใช้' };
+  const cutoff = ymdOffset_(-DAMAGE_REPORT_DAYS);
+  const rows = readTail_(ss.getSheetByName(SHEET_DAMAGED), 800)
+    .filter(r => String(r.store_id) === String(p.store_id) && formatTimestamp_(r.timestamp).slice(0, 10) >= cutoff)
+    .reverse();
+  const withPhoto = {};
+  rows.forEach(r => { if (String(r.photo || '') && r.report_id) withPhoto[String(r.report_id)] = true; });
+  return {
+    ok: true,
+    reports: rows.map(r => ({
+      damage_id: String(r.damage_id), report_id: String(r.report_id || ''), timestamp: formatTimestamp_(r.timestamp),
+      item_id: String(r.item_id), item_name: r.item_name, qty: Number(r.qty || 0), reason: r.reason, note: r.note,
+      user_name: r.user_name, mine: String(r.client_id || '') === String(p.client_id), status: String(r.status || ''),
+      has_photo: !!String(r.photo || '') || !!withPhoto[String(r.report_id || '')],
+    })),
+  };
+}
+
+/** One report's photo, for any registered user (rider list) or the owner. */
+function getDamagePhoto_(ss, p) {
+  if (!findUser_(ss, p.client_id)) return { ok: false, error: 'ไม่พบผู้ใช้' };
+  const rows = readTail_(ss.getSheetByName(SHEET_DAMAGED), 2000);
+  const hit = rows.find(r => String(r.damage_id) === String(p.damage_id));
+  if (!hit) return { ok: false, error: 'ไม่พบรายการ' };
+  const withPhoto = String(hit.photo || '') ? hit
+    : rows.find(r => hit.report_id && String(r.report_id) === String(hit.report_id) && String(r.photo || ''));
+  return withPhoto ? { ok: true, photo: String(withPhoto.photo) } : { ok: false, error: 'รายการนี้ไม่มีรูป' };
+}
+
+/** Owner decides on a pending staff report line. approve: stock comes off now. */
+function decideDamage_(ss, body, user, approve) {
+  return withLock_(() => {
+    const sh = ss.getSheetByName(SHEET_DAMAGED);
+    if (!sh || sh.getLastRow() < 2) return { ok: false, error: 'ไม่พบรายการ' };
+    const headers = headersOf_(sh);
+    const data = sh.getRange(2, 1, sh.getLastRow() - 1, headers.length).getValues();
+    const c = (n) => headers.indexOf(n);
+    for (let i = data.length - 1; i >= 0; i--) {
+      if (String(data[i][c('damage_id')]) !== String(body.damage_id)) continue;
+      const status = String(data[i][c('status')]).trim();
+      if (status !== DAMAGE_PENDING) {
+        return { ok: true, already: true, status: status }; // decided before (e.g. a retry): nothing more to do
+      }
+      const rowNum = i + 2;
+      const set = (col, v) => { if (c(col) > -1) sh.getRange(rowNum, c(col) + 1).setValue(v); };
+      if (approve) {
+        const inv = readInventory_(ss);
+        const item = inv.byId[String(data[i][c('item_id')])];
+        if (!item) return { ok: false, error: 'ไม่พบสินค้านี้ใน Inventory แล้ว' };
+        const taken = deductDamageStock_(ss, inv, item, Number(data[i][c('qty')] || 0), String(body.damage_id), user.name, data[i][c('reason')]);
+        set('stock_deducted', taken.deducted);
+        set('stock_item_id', taken.key);
+        set('status', ORDER_STATUS_SAVED);
+      } else {
+        set('status', DAMAGE_REJECTED);
+      }
+      set('approved_by', user.name);
+      set('approved_at', nowIso_());
+      invalidateDashboard_();
+      return { ok: true, status: approve ? ORDER_STATUS_SAVED : DAMAGE_REJECTED };
+    }
+    return { ok: false, error: 'ไม่พบรายการ' };
   });
 }
 
@@ -1955,9 +2234,10 @@ function nightlyMaintenance() {
   const step = (name, fn) => { try { fn(); } catch (err) { logError_('nightly/' + name, err); } };
 
   step('rebuild', () => withLock_(() => rebuildDailyStats_(ss, 2)));
-  step('backup', () => { backupSpreadsheet_(ss); props.setProperty('LAST_BACKUP', nowIso_()); });
+  // staging data is a throw-away copy: no Drive backups, no archive spreadsheet
+  if (isProd_()) step('backup', () => { backupSpreadsheet_(ss); props.setProperty('LAST_BACKUP', nowIso_()); });
   step('trim', () => trimSheet_(ss, SHEET_ERRORS, 500));
-  if (bkk_().ymd.slice(8) === '01') {
+  if (isProd_() && bkk_().ymd.slice(8) === '01') {
     step('archive', () => { archiveOld_(ss); props.setProperty('LAST_ARCHIVE', nowIso_()); });
   }
   props.setProperty('LAST_NIGHTLY', nowIso_());
@@ -2074,11 +2354,11 @@ function doGet(e) {
   try {
     const ss = getSS_();
 
-    if (action === 'ping') return jsonOut_({ ok: true, version: 'v2', server_now: nowIso_() });
+    if (action === 'ping') return jsonOut_({ ok: true, version: 'v2', env: envName_(), server_now: nowIso_() });
 
     if (action === 'getBootstrap') {
       const boot = buildBootstrap_(ss, p.client_id);
-      return jsonOut_(Object.assign({ ok: true, server_now: nowIso_() }, boot));
+      return jsonOut_(Object.assign({ ok: true, env: envName_(), server_now: nowIso_() }, boot));
     }
 
     if (action === 'getDashboard') {
@@ -2100,12 +2380,18 @@ function doGet(e) {
       return jsonOut_({ ok: true, couriers: sheetToObjects_(ss.getSheetByName(SHEET_COURIERS)).filter(c => isTrue_(c.active)) });
     }
     if (action === 'getUser') return jsonOut_({ ok: true, user: findUser_(ss, p.client_id) });
-    if (action === 'getCourierEarnings') return jsonOut_({ ok: true, earnings: earningsCached_(ss) });
+    if (action === 'getCourierEarnings') return jsonOut_({ ok: true, earnings: earningsFor_(ss, p.client_id) });
+    if (action === 'getCourierEarningDetail') return jsonOut_(getCourierEarningDetail_(ss, p));
     if (action === 'getCustomers') return jsonOut_({ ok: true, customers: sheetToObjects_(ss.getSheetByName(SHEET_CUSTOMERS)) });
     if (action === 'getOrders') {
       if (!p.store_id) return jsonOut_({ ok: false, error: 'missing store_id' });
       return jsonOut_({ ok: true, orders: getOrders_(ss, p.store_id, p.limit) });
     }
+    if (action === 'getDamageReports') {
+      if (!p.store_id) return jsonOut_({ ok: false, error: 'missing store_id' });
+      return jsonOut_(getDamageReports_(ss, p));
+    }
+    if (action === 'getDamagePhoto') return jsonOut_(getDamagePhoto_(ss, p));
 
     return jsonOut_({ ok: false, error: 'unknown action' });
   } catch (err) {
@@ -2122,6 +2408,8 @@ const OWNER_ACTIONS = {
   saveItemSettings: saveItemSettings_,
   recordDamage: recordDamage_,
   voidDamage: voidDamage_,
+  approveDamage: (ss, body, user) => decideDamage_(ss, body, user, true),
+  rejectDamage: (ss, body, user) => decideDamage_(ss, body, user, false),
   saveStoreHours: saveStoreHours_,
   addHoliday: (ss, body) => saveHoliday_(ss, body, false),
   removeHoliday: (ss, body) => saveHoliday_(ss, body, true),
@@ -2140,6 +2428,7 @@ function doPost(e) {
     if (action === 'registerUser') return jsonOut_(registerUser_(ss, body));
     if (action === 'resetCourierEarnings') return jsonOut_(resetCourierEarnings_(ss, body));
     if (action === 'lineJsSync') return jsonOut_(lineJsSync_(ss, body));
+    if (action === 'reportDamage') return jsonOut_(reportDamage_(ss, body));
 
     if (OWNER_ACTIONS[action]) {
       const user = requireOwner_(ss, body.client_id);
