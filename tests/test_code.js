@@ -267,18 +267,19 @@ post({ action: 'registerUser', client_id: 'CID-f2', name: 'F เอง' }); // s
 setCell('Users', 'client_id', 'CID-f1', 'courier_name', 'เอฟ');
 setCell('Users', 'client_id', 'CID-f2', 'courier_name', 'เอฟ');
 // an old unpaid order under the old courier name "เอฟ"
-oldA.appendRow(['ORD-old-f', today + ' 08:00:00', 'shop_a', 'CID-x', 'x', '', '', '', '', JSON.stringify([{ item_id: 'a3', item_name: 'Ammarit 600ml', qty: 3, price: 40, line_total: 110 }]), 'x', 110, 'เอฟ', 'บันทึกแล้ว', '', 'U-old-f']);
-const ord = (cid, items, extra) => post(Object.assign({ action: 'submitOrder', store_id: 'shop_a', client_id: cid, customer_name: 'ลูกค้า', items, client_uid: 'U-' + Math.random() }, extra || {}));
+oldA.appendRow(['ORD-old-f', today + ' 00:00:00', 'shop_a', 'CID-x', 'x', '', '', '', '', JSON.stringify([{ item_id: 'a3', item_name: 'Ammarit 600ml', qty: 3, price: 40, line_total: 110 }]), 'x', 110, 'เอฟ', 'บันทึกแล้ว', '', 'U-old-f']);
+// rows are found by client_uid: orders saved in the same millisecond share an ORD- id here
+const ord = (cid, items, extra) => { const uid = 'U-' + Math.random(); return Object.assign(post(Object.assign({ action: 'submitOrder', store_id: 'shop_a', client_id: cid, customer_name: 'ลูกค้า', items, client_uid: uid }, extra || {})), { uid }); };
 let ro = ord('CID-rider', [I('a5', 1)], { courier: 'เทพ' });
 ok(ro.ok && ro.courier === 'ไนซ์', 'rider order is credited to the rider; a courier sent by the phone is ignored');
-let row = sheetObjs('Orders_shop_a').find(x => x.order_id === ro.order_id);
+let row = sheetObjs('Orders_shop_a').find(x => x.client_uid === ro.uid);
 ok(row.courier === 'ไนซ์' && row.courier_client_id === 'CID-rider' && row.user_name === 'ไนซ์', 'order row stores courier name + courier_client_id from the user');
 ro = ord('CID-rider', [I('a5', 1)], { courier_client_id: 'CID-f1' });
 ok(ro.courier === 'ไนซ์', 'staff cannot record an order for someone else');
 ro = ord('CID-f2', [I('a1', 1)]);
 ok(ro.courier === 'เอฟ', 'courier_name maps "F เอง" to the old courier name "เอฟ"');
 ro = ord('CID-owner', [I('a5', 1)], { courier_client_id: 'CID-f1' });
-row = sheetObjs('Orders_shop_a').find(x => x.order_id === ro.order_id);
+row = sheetObjs('Orders_shop_a').find(x => x.client_uid === ro.uid);
 ok(ro.courier === 'เอฟ' && row.courier_client_id === 'CID-f1' && row.user_name === 'เจ้าของ', 'owner records for F: courier เอฟ, saved by เจ้าของ');
 ro = ord('CID-owner', [I('a5', 1)]);
 ok(ro.courier === 'เจ้าของ', 'owner without a choice is the courier themself');
@@ -313,5 +314,48 @@ ok(!post({ action: 'resetCourierEarnings', client_id: 'CID-f1', courier: 'เอ
 const multi = post({ action: 'reportDamage', client_id: 'CID-rider', store_id: 'shop_a', reasons: ['แตก / รั่ว', 'บุบ / ฉลากเสีย', 'แตก / รั่ว'], items: [{ item_id: 'a5', qty: 1 }], client_uid: 'R-multi' });
 ok(multi.ok && sheetObjs('Damaged').find(x => x.report_id === multi.report_id).reason === 'แตก / รั่ว, บุบ / ฉลากเสีย', 'several reasons stored as one text, duplicates dropped');
 ok(!post({ action: 'reportDamage', client_id: 'CID-rider', store_id: 'shop_a', reasons: [], items: [{ item_id: 'a5', qty: 1 }] }).ok, 'no reason ticked is refused');
+
+console.log('17. Store device (shared tablet) + owner PIN');
+post({ action: 'registerUser', client_id: 'CID-tab', name: 'แท็บเล็ตหน้าร้าน' });
+setCell('Users', 'client_id', 'CID-tab', 'permission', 'Store');
+ok(main.getSheetByName('Inventory').data[0].includes('category'), 'setupV2 added Inventory.category');
+const bootTab = get({ action: 'getBootstrap', client_id: 'CID-tab' });
+ok(bootTab.store_device === true && bootTab.my_courier === '' && bootTab.courier_choices.length > 0, 'tablet: store_device, no own courier, gets the courier list');
+ok(!bootTab.courier_choices.some(c => c.client_id === 'CID-tab'), 'the tablet itself is not offered as a courier');
+const noCourier = post({ action: 'submitOrder', client_id: 'CID-tab', store_id: 'shop_a', items: [I('a5', 1)], client_uid: 'T-1' });
+ok(!noCourier.ok, 'tablet order without a courier is refused');
+const tabOrder = post({ action: 'submitOrder', client_id: 'CID-tab', store_id: 'shop_a', items: [I('a5', 1)], courier_client_id: 'CID-f1', client_uid: 'T-2' });
+ok(tabOrder.ok && tabOrder.courier === 'เอฟ', 'tablet order is credited to the picked courier');
+ok(!post({ action: 'submitOrder', client_id: 'CID-tab', store_id: 'shop_a', items: [I('a5', 1)], courier_client_id: 'CID-tab', client_uid: 'T-3' }).ok, 'tablet cannot pick itself as courier');
+ok(get({ action: 'getCourierEarnings', client_id: 'CID-tab' }).earnings.length === 0, 'tablet without PIN sees no earnings');
+const dashNo = get({ action: 'getDashboard', client_id: 'CID-tab' });
+ok(!dashNo.ok && dashNo.not_owner && dashNo.need_pin, 'tablet dashboard without PIN: refused, asks for PIN');
+ok(!post({ action: 'setStock', client_id: 'CID-tab', store_id: 'shop_a', item_id: 'a5', qty: 9, client_uid: 'T-s1' }).ok, 'tablet owner action without PIN refused');
+ok(/ยังไม่ได้ตั้ง PIN/.test(post({ action: 'verifyOwnerPin', client_id: 'CID-tab', pin: '1234' }).error), 'no owner_pin in Settings yet: clear message');
+setCell('Settings', 'setting_key', 'owner_pin', 'setting_value', '0428');
+const wrong = post({ action: 'verifyOwnerPin', client_id: 'CID-tab', pin: '1111' });
+ok(!wrong.ok && wrong.wrong && /เหลือ 4/.test(wrong.error), 'wrong PIN refused, counts down');
+const good = post({ action: 'verifyOwnerPin', client_id: 'CID-tab', pin: '0428' });
+ok(good.ok && good.pin_token && good.expires_in === 300, 'right PIN gives a 5-minute token');
+ok(post({ action: 'verifyOwnerPin', client_id: 'CID-tab', pin: 428 }).ok, 'PIN kept as a number in the sheet (lost leading 0) still matches');
+ok(get({ action: 'getDashboard', client_id: 'CID-tab', pin_token: good.pin_token }).ok, 'tablet + token opens the dashboard');
+ok(get({ action: 'getCourierEarnings', client_id: 'CID-tab', pin_token: good.pin_token }).earnings.length >= 3, 'tablet + token sees every courier');
+ok(!get({ action: 'getDashboard', client_id: 'CID-f1', pin_token: good.pin_token }).ok, 'a token is bound to the device that unlocked it');
+ok(!post({ action: 'verifyOwnerPin', client_id: 'CID-f1', pin: '0428' }).ok, 'PIN cannot turn a staff phone into owner');
+for (let i = 0; i < 5; i++) post({ action: 'verifyOwnerPin', client_id: 'CID-tab', pin: '9999' });
+const locked = post({ action: 'verifyOwnerPin', client_id: 'CID-tab', pin: '0428' });
+ok(!locked.ok && locked.locked, 'after 5 wrong PINs even the right one is refused (lock-out)');
+
+console.log('18. payment method');
+const payT = post({ action: 'submitOrder', client_id: 'CID-f1', store_id: 'shop_a', items: [I('a5', 1)], payment_method: 'transfer', client_uid: 'P-1' });
+const payC = post({ action: 'submitOrder', client_id: 'CID-f1', store_id: 'shop_a', items: [I('a5', 1)], payment_method: 'cash', client_uid: 'P-2' });
+const payX = post({ action: 'submitOrder', client_id: 'CID-f1', store_id: 'shop_a', items: [I('a5', 1)], payment_method: 'bitcoin', client_uid: 'P-3' });
+ok(main.getSheetByName('Orders_shop_a').data[0].includes('payment_method'), 'Orders sheets get a payment_method column');
+// by client_uid: three saves in one millisecond share an ORD- timestamp id here
+const rowOf = uid => sheetObjs('Orders_shop_a').find(r => r.client_uid === uid);
+ok(rowOf('P-1').payment_method === 'โอน' && rowOf('P-2').payment_method === 'เงินสด', 'transfer / cash stored as โอน / เงินสด');
+ok(rowOf('P-3').payment_method === '', 'unknown payment method stored blank');
+const histP = get({ action: 'getOrders', store_id: 'shop_a', limit: 10 }).orders;
+ok(histP.some(o => o.payment_method === 'โอน') && histP.some(o => o.payment_method === 'เงินสด'), 'history shows the payment method');
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

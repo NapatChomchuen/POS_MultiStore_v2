@@ -22,6 +22,7 @@ const state = {
   customers: [],      // customer directory, loaded once per session (see ensureCustomersLoaded)
   customersLoaded: false,
   cart: {},          // item_id -> { item_name, price, qty }
+  payMethod: 'transfer', // bill panel default: most customers transfer
   orders: [],        // order history of the store currently open (newest first)
   historyScope: 'all', // 'all' = everyone's orders in this store, 'mine' = this device only
   lastSubmit: null,  // payload of the last save attempt, kept so a failed save can be retried safely
@@ -71,7 +72,7 @@ function netBusy(delta) {
 
 /** Spinner + text, for lists and boxes that are waiting on the server. */
 function loadingHtml(text) {
-  return `<div class="history-empty loading-row"><span class="spinner"></span>${escapeHtml(text || 'กำลังโหลด...')}</div>`;
+  return `<div class="history-empty loading-row"><span class="spinner"></span>${escapeHtml(text || 'Loading...')}</div>`;
 }
 
 async function apiFetch(url, options, opts) {
@@ -88,16 +89,16 @@ async function apiFetchInner(url, options, { timeoutMs = API_TIMEOUT_MS, retries
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const res = await fetch(url, Object.assign({ signal: ctrl.signal }, options));
-      if (!res.ok) throw new Error(`เซิร์ฟเวอร์ตอบกลับผิดพลาด (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(`Server error (HTTP ${res.status})`);
       const text = await res.text();
       try {
         return JSON.parse(text);
       } catch (parseErr) {
-        throw new Error('เซิร์ฟเวอร์ไม่ได้ตอบกลับเป็นข้อมูลที่ถูกต้อง (Apps Script อาจติดโควตา)');
+        throw new Error('The server sent back something unexpected (Apps Script may be over quota)');
       }
     } catch (err) {
       lastErr = err && err.name === 'AbortError'
-        ? new Error(`เซิร์ฟเวอร์ไม่ตอบกลับภายใน ${Math.round(timeoutMs / 1000)} วินาที`)
+        ? new Error(`No answer from the server within ${Math.round(timeoutMs / 1000)} s`)
         : err;
       if (attempt === retries) break;
       await new Promise(r => setTimeout(r, 1000 * (attempt + 1))); // backoff
@@ -153,6 +154,7 @@ function goBack() {
 function showPage(id) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.getElementById(id).classList.add('active');
+  updateDrawer(); // the tablet's permanent sidebar shows which page is open
 }
 
 /* ---------------- Init / identify user ----------------
@@ -205,7 +207,7 @@ async function loadBootstrap() {
     console.warn('getBootstrap unavailable, using legacy calls:', res && res.error);
   } catch (err) {
     console.error(err);
-    showToast('เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ: ' + (err.message || err));
+    showToast('Could not reach the server: ' + (err.message || err));
   }
   await legacyBootstrap();
 }
@@ -219,6 +221,8 @@ function applyBootstrap(res) {
   state.hours = res.hours || { hours: [], holidays: [] };
   state.myCourier = res.my_courier || '';
   state.courierChoices = res.courier_choices || [];
+  state.storeDevice = !!res.store_device; // the shared shop tablet (permission "Store")
+  if (state.storeDevice && !pinToken()) renderEarningsLocked();
 
   renderStoreGrid();
 
@@ -265,14 +269,15 @@ async function loadCourierEarnings({ force = false } = {}) {
   if (!force && Date.now() - lastEarningsLoad < EARNINGS_MIN_INTERVAL_MS) return;
   lastEarningsLoad = Date.now();
   const panel = document.getElementById('courier-earnings');
+  if (state.storeDevice && !pinToken()) { renderEarningsLocked(); return; }
   if (panel.hidden) { // first load: show where the numbers will appear
-    document.getElementById('courier-earnings-title').textContent = 'กำลังโหลดค่าส่ง...';
+    document.getElementById('courier-earnings-title').textContent = 'Loading earnings...';
     document.getElementById('courier-earnings-lines').innerHTML = '<i class="sk sk-line"></i><i class="sk sk-line short"></i>';
     panel.hidden = false;
     panel.dataset.loading = '1';
   }
   try {
-    const { earnings } = await apiGet('getCourierEarnings', { client_id: state.clientId });
+    const { earnings } = await apiGet('getCourierEarnings', { client_id: state.clientId, pin_token: pinToken() });
     renderCourierEarnings(earnings || []);
   } catch (err) {
     console.warn('courier earnings unavailable', err);
@@ -289,35 +294,46 @@ function renderCourierEarnings(earnings) {
     panel.hidden = true;
     return;
   }
-  const owner = isOwnerUser();
+  const owner = hasOwnerRights();
   document.getElementById('courier-earnings-title').textContent = owner
-    ? 'รายได้คนส่งที่ยังไม่จ่าย (ผู้ชายขายน้ำ)'
-    : 'ค่าส่งของฉันที่ยังไม่ได้รับ (ผู้ชายขายน้ำ)';
+    ? 'Unpaid courier earnings'
+    : 'My unpaid earnings';
   linesEl.innerHTML = earnings.map(e => `
     <div class="courier-earnings-line">
       <span class="courier-earnings-name">${escapeHtml(e.courier)}</span>
-      <span class="courier-earnings-amt">${e.total.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} บาท</span>
-      <button class="courier-info-btn" data-info="${escapeHtml(e.courier)}" aria-label="ดูที่มาของค่าส่ง ${escapeHtml(e.courier)}">i</button>
-      ${owner ? `<button class="courier-reset-btn" data-courier="${escapeHtml(e.courier)}">จ่ายแล้ว/รีเซ็ต</button>` : ''}
+      <span class="courier-earnings-amt">฿${e.total.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+      <button class="courier-info-btn" data-info="${escapeHtml(e.courier)}" aria-label="How ${escapeHtml(e.courier)} earnings add up">i</button>
+      ${owner ? `<button class="courier-reset-btn" data-courier="${escapeHtml(e.courier)}">Mark paid</button>` : ''}
     </div>
   `).join('');
   panel.hidden = false;
 }
 
+/** Shop tablet without the PIN: the courier money stays hidden behind a lock. */
+function renderEarningsLocked() {
+  const panel = document.getElementById('courier-earnings');
+  document.getElementById('courier-earnings-title').textContent = 'Courier earnings (owner only)';
+  document.getElementById('courier-earnings-lines').innerHTML =
+    '<button type="button" class="pin-unlock-btn" data-unlock-earnings>' + ic('lock') + ' Enter PIN to view / pay couriers</button>';
+  panel.hidden = false;
+}
+
 async function resetCourierEarnings(courierName) {
-  const ok = confirm(`ยืนยันว่าจ่ายค่าส่งให้ "${courierName}" แล้ว?\nยอดคงเหลือของคนส่งคนนี้จะรีเซ็ตเป็น 0.- (ออเดอร์เก่ายังอยู่ในชีตครบ ไม่มีอะไรถูกลบ)`);
+  if (!(await ensureOwner('Enter the PIN to mark a courier as paid'))) return;
+  const ok = confirm(`Mark "${courierName}" as paid?\nTheir unpaid balance goes back to 0 (old orders stay in the sheet, nothing is deleted).`);
   if (!ok) return;
 
   try {
-    const res = await apiPost('resetCourierEarnings', { courier: courierName, client_id: state.clientId });
+    const res = await apiPost('resetCourierEarnings', { courier: courierName, client_id: state.clientId, pin_token: pinToken() });
+    if (res.need_pin) { clearPin(); showToast('PIN expired — enter it again'); return; }
     if (res.ok) {
-      showToast(`รีเซ็ตยอดของ ${courierName} แล้ว`);
+      showToast(`${courierName} marked as paid`);
       loadCourierEarnings({ force: true }); // the numbers really did just change
     } else {
-      showToast('รีเซ็ตไม่สำเร็จ: ' + res.error);
+      showToast('Could not mark as paid: ' + res.error);
     }
   } catch (err) {
-    showToast('รีเซ็ตไม่สำเร็จ ตรวจสอบการเชื่อมต่อ');
+    showToast('Could not mark as paid — check the connection');
     console.error(err);
   }
 }
@@ -392,7 +408,7 @@ async function handleNewAvatarChosen(file) {
 
 async function handleExistingAvatarChosen(file) {
   if (!file || !state.user) return;
-  showToast('กำลังอัพโหลดรูป...');
+  showToast('Uploading photo...');
   try {
     const resized = await resizeImageFile(file);
     const { user } = await apiPost('registerUser', {
@@ -404,9 +420,9 @@ async function handleExistingAvatarChosen(file) {
     });
     state.user = user;
     renderProfile();
-    showToast('เปลี่ยนรูปโปรไฟล์แล้ว');
+    showToast('Profile photo updated');
   } catch (err) {
-    showToast('อัพโหลดรูปไม่สำเร็จ');
+    showToast('Photo upload failed');
     console.error(err);
   }
 }
@@ -483,7 +499,7 @@ async function openStore(store, opts = {}) {
     state.inventoryByStore[store.store_id] = items || [];
     applyInventory(items || []);
   } catch (err) {
-    showToast('โหลดสินค้าไม่สำเร็จ');
+    showToast('Could not load products');
     console.error(err);
   }
 }
@@ -492,8 +508,75 @@ function applyInventory(items) {
   state.inventory = items;
   state.invById = {};
   state.inventory.forEach(i => (state.invById[i.item_id] = i));
+  state.activeCategory = 'all';
+  renderCategoryTabs();
   renderProductGrid();
   renderSummary();
+}
+
+/* ---------------- Brand tabs (tablet layout) ----------------
+ * Inventory.category wins; when it is blank the brand is read from the item
+ * name, so the tabs work without anyone filling the sheet in. */
+const CATEGORY_GUESS = [
+  [/ammarit|อำมฤต/i, 'Ammarit'],
+  [/crystal|คริสตัล/i, 'Crystal'],
+  [/singha|สิงห์/i, 'Singha'],
+  [/all\s*-?\s*spring|ออลสปริง/i, 'All Spring'],
+];
+function categoryOf(item) {
+  const set = String(item.category || '').trim();
+  if (set) return set;
+  const name = String(item.item_name || '');
+  const hit = CATEGORY_GUESS.find(([re]) => re.test(name));
+  return hit ? hit[1] : 'Other';
+}
+
+function renderCategoryTabs() {
+  const nav = document.getElementById('category-tabs');
+  const cats = [];
+  state.inventory.forEach(i => { const c = categoryOf(i); if (cats.indexOf(c) === -1) cats.push(c); });
+  if (cats.length < 2) { nav.hidden = true; nav.innerHTML = ''; return; }
+  nav.hidden = false;
+  const count = c => state.inventory.filter(i => c === 'all' || categoryOf(i) === c).length;
+  nav.innerHTML = [['all', 'All']].concat(cats.map(c => [c, c])).map(([id, label]) =>
+    `<button type="button" class="category-tab${state.activeCategory === id ? ' active' : ''}" data-cat="${escapeHtml(id)}">
+      <span class="cat-icon">${ic(id === 'all' ? 'grid' : 'droplet')}</span>
+      <span class="cat-name">${escapeHtml(label)}</span>
+      <span class="cat-count">${count(id)} ${count(id) === 1 ? 'item' : 'items'}</span>
+    </button>`).join('');
+}
+
+function setCategory(cat) {
+  state.activeCategory = cat;
+  document.querySelectorAll('#category-tabs .category-tab').forEach(b => b.classList.toggle('active', b.dataset.cat === cat));
+  // the filter only bites on the tablet layout (style.css): phones keep the full list
+  document.querySelectorAll('#product-grid .product-tile').forEach(t => {
+    t.classList.toggle('cat-hidden', cat !== 'all' && t.dataset.cat !== cat);
+  });
+  document.getElementById('product-grid').scrollTop = 0;
+}
+
+function stockText(item) {
+  // same rule as planStock: "x3" sets draw stock_per_unit packs from the linked single item
+  const link = String(item.stock_item_id || '').trim();
+  const base = link && state.invById[link] ? state.invById[link] : item;
+  if (!isTrackedStock(base)) return '';
+  const per = Number(item.stock_per_unit) > 0 ? Number(item.stock_per_unit) : 1;
+  const left = Math.floor(Number(base.stock_qty) / per);
+  return left > 0 ? `${left} left` : 'Out of stock';
+}
+
+/** After a save the server reports new stock: refresh the "เหลือ N" labels in place. */
+function refreshStockLabels() {
+  document.querySelectorAll('#product-grid .product-tile').forEach(tile => {
+    const box = tile.querySelector('.product-box');
+    const item = box && state.invById[box.dataset.id];
+    const el = tile.querySelector('.product-stock');
+    if (!item || !el) return;
+    const t = stockText(item);
+    el.textContent = t;
+    el.classList.toggle('out', t === 'Out of stock');
+  });
 }
 
 function renderProductGrid() {
@@ -502,13 +585,17 @@ function renderProductGrid() {
   state.inventory.forEach(item => {
     const tile = document.createElement('div');
     tile.className = 'product-tile';
+    tile.dataset.cat = categoryOf(item);
+    if (state.activeCategory && state.activeCategory !== 'all' && tile.dataset.cat !== state.activeCategory) tile.classList.add('cat-hidden');
     const boxStyle = item.image_url ? ` style="background-image:url('${optimizedImageUrl(item.image_url)}')"` : '';
+    const stock = stockText(item);
     tile.innerHTML = `
       <div class="product-box" data-id="${item.item_id}"${boxStyle}>
         <div class="product-qty-badge">0</div>
       </div>
       <div class="product-name">${item.item_name}</div>
-      <div class="product-price">${item.price}.-</div>
+      <div class="product-price">฿${item.price}</div>
+      ${stock ? `<div class="product-stock${stock === 'Out of stock' ? ' out' : ''}">${stock}</div>` : ''}
       <div class="product-stepper">
         <button class="stepper-btn" data-action="dec" data-id="${item.item_id}">−</button>
         <span class="stepper-qty" data-qty-for="${item.item_id}">0</span>
@@ -591,20 +678,39 @@ function renderSummary() {
   const linesEl = document.getElementById('summary-lines');
   const items = Object.values(state.cart);
 
+  const qtyAll = items.reduce((n, it) => n + Number(it.qty || 0), 0);
+  document.getElementById('summary-items').textContent = qtyAll;
+  document.getElementById('summary-count').textContent = items.length ? `${items.length} ${items.length === 1 ? 'item' : 'items'}` : '';
   if (items.length === 0) {
-    linesEl.innerHTML = '<div class="summary-empty">ยังไม่ได้เลือกสินค้า</div>';
+    linesEl.innerHTML = `<div class="summary-empty">${ic('cart')}<span>No items yet</span><small>Tap a product to add it</small></div>`;
     document.getElementById('summary-total').textContent = 0;
+    renderStockWarning(items);
     return;
   }
 
   const lineTotals = calcLineTotals(items, state.invById);
 
-  linesEl.innerHTML = items.map((it, i) => `
-    <div class="summary-line">
-      <span class="summary-line-name">${it.item_name} x${it.qty}</span>
-      <span class="summary-line-amt">${lineTotals[i]}.-</span>
-    </div>
-  `).join('');
+  linesEl.innerHTML = items.map((it, i) => {
+    const inv = state.invById[it.item_id] || {};
+    const thumb = inv.image_url ? ` style="background-image:url('${optimizedImageUrl(inv.image_url)}')"` : '';
+    const id = escapeHtml(it.item_id);
+    return `
+    <div class="summary-line bill-card">
+      <span class="bill-thumb"${thumb}></span>
+      <span class="bill-info">
+        <span class="summary-line-name">${escapeHtml(it.item_name)}<span class="sum-x"> x${it.qty}</span></span>
+        <span class="bill-unit">฿${escapeHtml(String(it.price))} <span class="muted">× ${it.qty}</span></span>
+      </span>
+      <span class="bill-right">
+        <span class="bill-top"><span class="summary-line-amt">฿${lineTotals[i]}</span><button type="button" class="sum-del" data-sum="del" data-id="${id}" aria-label="Remove">${ic('trash')}</button></span>
+        <span class="summary-line-ctrl">
+          <button type="button" class="sum-btn" data-sum="dec" data-id="${id}" aria-label="Less">${ic('minus')}</button>
+          <b class="sum-qty">${it.qty}</b>
+          <button type="button" class="sum-btn plus" data-sum="inc" data-id="${id}" aria-label="More">${ic('plus')}</button>
+        </span>
+      </span>
+    </div>`;
+  }).join('');
 
   const total = lineTotals.reduce((s, v) => s + v, 0);
   document.getElementById('summary-total').textContent = total;
@@ -649,9 +755,9 @@ function renderStockWarning(items) {
   }
   el.hidden = false;
   el.innerHTML = `
-    <b>⚠️ สต็อกในร้านไม่พอ</b>
-    ${short.map(s => `<div>${escapeHtml(s.name)} x${escapeHtml(String(s.qty))} (เหลือ ${escapeHtml(String(s.left))} แพ็ค)</div>`).join('')}
-    <div class="muted">บันทึกได้ตามปกติ — รายการนี้จะติดป้าย "ซื้อจากร้านอื่น"</div>`;
+    <b>${ic('alert')} Not enough stock in the shop</b>
+    ${short.map(s => `<div>${escapeHtml(s.name)} x${escapeHtml(String(s.qty))} (${escapeHtml(String(s.left))} packs left)</div>`).join('')}
+    <div class="muted">You can still save — this line will be marked "bought from another shop"</div>`;
 }
 
 /* ---------------- Store hours (v2) ----------------
@@ -696,19 +802,19 @@ function renderClosedBanner() {
   if (!state.currentStore) { el.hidden = true; return; }
   const st = storeOpenState(state.currentStore.store_id);
   if (st.open) { el.hidden = true; return; }
-  let why = 'นอกเวลาทำการ';
-  if (st.reason === 'holiday') why = 'วันหยุดร้าน' + (st.note ? ` (${st.note})` : '');
-  else if (st.today && st.today.closed) why = 'วันนี้ร้านปิด';
-  else if (st.today && st.today.open_time) why = `นอกเวลาทำการ (วันนี้เปิด ${st.today.open_time}–${st.today.close_time})`;
+  let why = 'Outside opening hours';
+  if (st.reason === 'holiday') why = 'Shop holiday' + (st.note ? ` (${st.note})` : '');
+  else if (st.today && st.today.closed) why = 'Closed today';
+  else if (st.today && st.today.open_time) why = `Outside opening hours (today ${st.today.open_time}–${st.today.close_time})`;
   el.hidden = false;
-  el.innerHTML = `🌙 <b>ร้านปิดอยู่ตอนนี้</b> — ${escapeHtml(why)}<br><span class="muted">บันทึกได้ตามปกติ แต่ออเดอร์จะติดป้าย "บันทึกตอนร้านปิด"</span>`;
+  el.innerHTML = `${ic('moon')} <b>The shop is closed now</b> — ${escapeHtml(why)}<br><span class="muted">You can still save; the order will be marked "saved while closed"</span>`;
 }
 
 /* ---------------- Save order -> pick courier -> submit ---------------- */
 function openCourierModal() {
   const items = Object.values(state.cart);
   if (items.length === 0) {
-    showToast('กรุณาเลือกสินค้าก่อน');
+    showToast('Add some items first');
     return;
   }
   resetCustomerSection();
@@ -819,15 +925,15 @@ function pickCustomer(cust) {
   document.getElementById('customer-picked-name').textContent = cust.name;
 
   const phoneEl = document.getElementById('customer-picked-phone');
-  phoneEl.textContent = cust.phone ? `โทร: ${cust.phone}` : '';
+  phoneEl.textContent = cust.phone ? `Phone: ${cust.phone}` : '';
   phoneEl.hidden = !cust.phone;
 
   const addrEl = document.getElementById('customer-picked-address');
-  addrEl.textContent = cust.address ? `ที่อยู่: ${cust.address}` : '';
+  addrEl.textContent = cust.address ? `Address: ${cust.address}` : '';
   addrEl.hidden = !cust.address;
 
   const noteEl = document.getElementById('customer-picked-note');
-  noteEl.textContent = cust.note ? `หมายเหตุ: ${cust.note}` : '';
+  noteEl.textContent = cust.note ? `Note: ${cust.note}` : '';
   noteEl.hidden = !cust.note;
 }
 
@@ -846,7 +952,10 @@ function clearPickedCustomer() {
  * attached to it. */
 function readCustomerFormState() {
   const name = document.getElementById('customer-search').value.trim();
-  if (!name) return { valid: false };
+  if (!name) {
+    // customer name is optional: a blank one is saved as a walk-in order
+    return { valid: true, fields: { customer_id: '', customer_name: '', customer_phone: '', customer_address: '', customer_note: '', save_customer: false } };
+  }
 
   if (state.pendingCustomer) {
     const c = state.pendingCustomer;
@@ -887,31 +996,52 @@ function myCourierName() {
 function renderCourierOptions() {
   const self = document.getElementById('courier-self');
   const select = document.getElementById('courier-select');
+  const chips = document.getElementById('courier-chips');
+  chips.hidden = true;
+  if (state.storeDevice) {
+    // shop tablet: whoever delivers must be picked, every order
+    state.pickedCourierId = '';
+    select.hidden = true;
+    self.hidden = false;
+    self.innerHTML = '<span class="muted">Who delivers this order? <span class="required-star">*</span></span>';
+    chips.hidden = false;
+    chips.innerHTML = (state.courierChoices || []).map(c =>
+      `<button type="button" class="courier-chip" data-courier-id="${escapeHtml(c.client_id)}">${ic('bike')} ${escapeHtml(c.courier)}</button>`).join('')
+      || '<div class="muted">No couriers yet</div>';
+    return;
+  }
   const choices = isOwnerUser() ? (state.courierChoices || []) : [];
   if (!choices.length) {
     self.hidden = false;
-    self.innerHTML = `🛵 <b>${escapeHtml(myCourierName() || '-')}</b> <span class="muted">(คุณ)</span>`;
+    self.innerHTML = `${ic('bike')} <b>${escapeHtml(myCourierName() || '-')}</b> <span class="muted">(you)</span>`;
     select.hidden = true;
     return;
   }
+  // owner: tap a courier, same as tapping products (no dropdown); "me" is picked to start with
+  state.pickedCourierId = '';
   self.hidden = false;
-  self.innerHTML = '<span class="muted">บันทึกในชื่อคนส่ง:</span>';
-  select.hidden = false;
+  self.innerHTML = '<span class="muted">Record under courier:</span>';
+  select.hidden = true;
   const mine = myCourierName();
-  const opts = [{ client_id: '', courier: mine + ' (ฉันเอง)' }]
+  const opts = [{ client_id: '', courier: mine + ' (me)' }]
     .concat(choices.filter(c => c.courier !== mine));
-  select.innerHTML = opts.map(c => `<option value="${escapeHtml(c.client_id)}">${escapeHtml(c.courier)}</option>`).join('');
+  chips.hidden = false;
+  chips.innerHTML = opts.map(c =>
+    `<button type="button" class="courier-chip${c.client_id === '' ? ' active' : ''}" data-courier-id="${escapeHtml(c.client_id)}">${ic('bike')} ${escapeHtml(c.courier)}</button>`).join('');
 }
 
 function confirmOrder() {
   const customerForm = readCustomerFormState();
   if (!customerForm.valid) {
-    showToast('กรุณาใส่ชื่อลูกค้าก่อน');
+    showToast('Enter the customer name first');
     document.getElementById('customer-search').focus();
     return;
   }
-  const select = document.getElementById('courier-select');
-  const pickedId = select.hidden ? '' : select.value;
+  if (state.storeDevice && !state.pickedCourierId) {
+    showToast('Pick the courier first');
+    return;
+  }
+  const pickedId = state.pickedCourierId || ''; // '' = the signed-in courier (not used on the shop tablet)
   const picked = pickedId ? (state.courierChoices || []).find(c => c.client_id === pickedId) : null;
   state.pendingCourier = picked ? picked.courier : myCourierName();
   state.pendingCourierClientId = pickedId;
@@ -936,14 +1066,15 @@ async function submitOrder(retryPayload) {
     items: Object.values(state.cart),
     courier: state.pendingCourier,
     courier_client_id: state.pendingCourierClientId || '',
+    payment_method: state.payMethod || 'transfer',
     client_uid: newClientUid(),
   }, state.pendingCustomerFields || {});
   state.lastSubmit = payload;
 
   const btn = document.getElementById('btn-save-order');
-  const btnLabel = btn.textContent;
+  const btnLabel = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = '<span class="spinner spinner-btn"></span>กำลังบันทึก...';
+  btn.innerHTML = '<span class="spinner spinner-btn"></span>Saving...';
 
   try {
     // Saving is the one thing that must not give up early, and retrying is safe
@@ -955,6 +1086,7 @@ async function submitOrder(retryPayload) {
       state.cart = {};
       resetProductQuantities();
       renderSummary();
+      setPayMethod('transfer'); // back to the usual choice for the next customer
       showResultModal(true, res, payload);
     } else {
       showResultModal(false, res, payload);
@@ -963,10 +1095,10 @@ async function submitOrder(retryPayload) {
     console.error(err);
     // report what actually went wrong — this used to always claim the phone had
     // no internet, even when the real cause was an Apps Script timeout or error
-    showResultModal(false, { error: err.message || 'เชื่อมต่ออินเทอร์เน็ตไม่ได้' }, payload);
+    showResultModal(false, { error: err.message || 'No internet connection' }, payload);
   } finally {
     btn.disabled = false;
-    btn.textContent = btnLabel;
+    btn.innerHTML = btnLabel;
   }
 }
 
@@ -984,6 +1116,7 @@ function applyStockAfter(stockAfter) {
       (list || []).forEach(it => { if (String(it.item_id) === id) it.stock_qty = stockAfter[id]; });
     });
   });
+  refreshStockLabels();
 }
 
 function resetProductQuantities() {
@@ -1008,32 +1141,35 @@ function showResultModal(ok, res, payload) {
   const detail = document.getElementById('result-detail');
   const retryBtn = document.getElementById('btn-result-retry');
 
-  icon.textContent = ok ? '✓' : '✕';
+  icon.innerHTML = ok ? ic('check') : ic('x');
   icon.className = 'result-icon ' + (ok ? 'ok' : 'fail');
   retryBtn.hidden = ok;
+  // after a failure "Try again" is the main button, so Close steps back to a link
+  document.getElementById('btn-result-close').className = ok ? 'btn-close-main' : 'btn-cancel';
 
   if (ok) {
-    title.textContent = res.duplicate ? 'ออเดอร์นี้บันทึกไว้แล้ว' : 'บันทึกออเดอร์สำเร็จ';
+    title.textContent = res.duplicate ? 'Order already saved' : 'Order saved';
     sub.textContent = res.duplicate
-      ? 'ระบบตรวจพบว่าออเดอร์เดิมเข้าชีตไปเรียบร้อยแล้ว จึงไม่บันทึกซ้ำ'
-      : 'ข้อมูลเข้า Google Sheet เรียบร้อยแล้ว';
+      ? 'This order was already in the sheet, so it was not saved twice'
+      : 'Saved to the Google Sheet';
     const customerName = res.customer_name || payload.customer_name || '';
     const flags = [];
-    if (res.after_hours) flags.push('<div class="order-flag flag-closed">🌙 บันทึกตอนร้านปิด</div>');
+    if (res.after_hours) flags.push('<div class="order-flag flag-closed">' + ic('moon') + ' Saved while closed</div>');
     if (res.outsourced_items && res.outsourced_items.length) {
-      flags.push(`<div class="order-flag flag-outsourced">🛒 ซื้อจากร้านอื่น: ${escapeHtml(res.outsourced_items.join(', '))}</div>`);
+      flags.push(`<div class="order-flag flag-outsourced">${ic('cart')} Bought from another shop: ${escapeHtml(res.outsourced_items.join(', '))}</div>`);
     }
     detail.innerHTML = flags.join('') + `
-      ${customerName ? `<div class="result-line"><span>ลูกค้า</span><b>${escapeHtml(customerName)}</b></div>` : ''}
-      <div class="result-line"><span>ยอดรวม</span><b>${res.total} บาท</b></div>
-      <div class="result-line"><span>คนส่ง</span><b>${escapeHtml(res.courier || payload.courier || '-')}</b></div>
-      <div class="result-line"><span>เวลา</span><b>${escapeHtml(res.timestamp || nowLocalString())}</b></div>
-      <div class="result-line"><span>เลขที่</span><b>${escapeHtml(String(res.order_id || '-'))}</b></div>
+      ${customerName ? `<div class="result-line"><span>Customer</span><b>${escapeHtml(customerName)}</b></div>` : ''}
+      <div class="result-line"><span>Total</span><b>฿${res.total}</b></div>
+      ${payload.payment_method ? `<div class="result-line"><span>Payment</span><b>${escapeHtml(PAY_LABEL_EN[payload.payment_method] || payload.payment_method)}</b></div>` : ''}
+      <div class="result-line"><span>Courier</span><b>${escapeHtml(res.courier || payload.courier || '-')}</b></div>
+      <div class="result-line"><span>Time</span><b>${escapeHtml(res.timestamp || nowLocalString())}</b></div>
+      <div class="result-line"><span>Order no.</span><b>${escapeHtml(String(res.order_id || '-'))}</b></div>
     `;
   } else {
-    title.textContent = 'บันทึกไม่สำเร็จ';
-    sub.textContent = 'ออเดอร์ยังไม่เข้าชีต ของในตะกร้ายังอยู่ครบ กดลองอีกครั้งได้เลย';
-    detail.innerHTML = `<div class="result-error">${escapeHtml(String(res.error || 'ไม่ทราบสาเหตุ'))}</div>`;
+    title.textContent = 'Not saved';
+    sub.textContent = 'The order is not in the sheet yet and your items are still here. Tap Try again.';
+    detail.innerHTML = `<div class="result-error">${escapeHtml(String(res.error || 'Unknown error'))}</div>`;
   }
   modal.classList.add('active');
 }
@@ -1046,6 +1182,24 @@ function nowLocalString() {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** Line icon from the SVG sprite at the top of index.html. */
+function ic(name) {
+  return `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+}
+
+/* ---------------- Payment method (bill panel) ----------------
+ * Most customers transfer, so that is the default after every order. The app
+ * sends 'transfer' / 'cash'; the sheet stores โอน / เงินสด (see Code.gs). */
+const PAY_LABEL_EN = { 'โอน': 'Transfer', 'เงินสด': 'Cash', transfer: 'Transfer', cash: 'Cash' };
+function setPayMethod(method) {
+  state.payMethod = method === 'cash' ? 'cash' : 'transfer';
+  document.querySelectorAll('#pay-methods .pay-btn').forEach(b => {
+    const on = b.dataset.pay === state.payMethod;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', String(on));
+  });
 }
 
 function escapeHtml(str) {
@@ -1065,14 +1219,14 @@ function escapeHtml(str) {
 async function openHistory() {
   rememberBack();
   if (!state.currentStore) return;
-  document.getElementById('history-store-name').textContent = 'ประวัติ · ' + state.currentStore.name;
+  document.getElementById('history-store-name').textContent = 'History · ' + state.currentStore.name;
   showPage('page-history');
   loadOrders();
 }
 
 async function loadOrders() {
   const listEl = document.getElementById('history-list');
-  listEl.innerHTML = loadingHtml('กำลังโหลดออเดอร์...');
+  listEl.innerHTML = loadingHtml('Loading orders...');
   document.getElementById('history-stats').innerHTML = '';
   try {
     const res = await apiGet('getOrders', { store_id: state.currentStore.store_id, limit: 100 });
@@ -1081,7 +1235,7 @@ async function loadOrders() {
     renderHistory();
   } catch (err) {
     console.error(err);
-    listEl.innerHTML = '<div class="history-empty">โหลดประวัติไม่สำเร็จ — ตรวจสอบการเชื่อมต่อแล้วกด ⟳ อีกครั้ง</div>';
+    listEl.innerHTML = '<div class="history-empty">Could not load history — check the connection and tap reload</div>';
   }
 }
 
@@ -1105,12 +1259,12 @@ function renderHistory() {
   const todayOrders = orders.filter(o => String(o.timestamp || '').slice(0, 10) === today && !isVoided(o));
   const todayTotal = todayOrders.reduce((s, o) => s + Number(o.total || 0), 0);
   statsEl.innerHTML = `
-    <div class="history-stat"><span>ออเดอร์วันนี้</span><b>${todayOrders.length} รายการ</b></div>
-    <div class="history-stat"><span>ยอดรวมวันนี้</span><b>${todayTotal.toLocaleString('th-TH')} บาท</b></div>
+    <div class="history-stat"><span>Orders today</span><b>${todayOrders.length}</b></div>
+    <div class="history-stat"><span>Sales today</span><b>฿${todayTotal.toLocaleString('en-US')}</b></div>
   `;
 
   if (!orders.length) {
-    listEl.innerHTML = '<div class="history-empty">ยังไม่มีออเดอร์</div>';
+    listEl.innerHTML = '<div class="history-empty">No orders yet</div>';
     return;
   }
 
@@ -1122,33 +1276,33 @@ function renderHistory() {
     const time = ts.slice(11, 16);
     if (date !== lastDate) {
       lastDate = date;
-      html += `<div class="history-date">${escapeHtml(date === today ? 'วันนี้ · ' + date : date)}</div>`;
+      html += `<div class="history-date">${escapeHtml(date === today ? 'Today · ' + date : date)}</div>`;
     }
 
     const voided = isVoided(o);
     const lines = (o.items || []).map(it => `
       <div class="history-item-line">
         <span>${escapeHtml(it.item_name)} x${escapeHtml(String(it.qty))}</span>
-        <span>${escapeHtml(String(it.line_total !== undefined ? it.line_total : (Number(it.price || 0) * Number(it.qty || 0))))}.-</span>
-      </div>`).join('') || '<div class="history-item-line"><span>ไม่มีรายละเอียดสินค้า</span></div>';
+        <span>฿${escapeHtml(String(it.line_total !== undefined ? it.line_total : (Number(it.price || 0) * Number(it.qty || 0))))}</span>
+      </div>`).join('') || '<div class="history-item-line"><span>No item details</span></div>';
 
     html += `
       <div class="history-card${voided ? ' voided' : ''}" data-order-id="${escapeHtml(String(o.order_id))}">
         <div class="history-card-head">
           <span class="history-time">${escapeHtml(time)}</span>
-          <span class="history-badge${voided ? ' void' : ''}">${escapeHtml(voided ? 'ยกเลิกแล้ว' : 'บันทึกแล้ว')}</span>
-          <span class="history-total">${Number(o.total || 0).toLocaleString('th-TH')}.-</span>
+          <span class="history-badge${voided ? ' void' : ''}">${escapeHtml(voided ? 'Voided' : 'Saved')}</span>
+          <span class="history-total">฿${Number(o.total || 0).toLocaleString('en-US')}</span>
         </div>
-        <div class="history-meta">${escapeHtml(o.user_name || '-')} · ส่งโดย ${escapeHtml(o.courier || '-')}${o.customer_name ? ` · ลูกค้า ${escapeHtml(o.customer_name)}` : ''}</div>
+        <div class="history-meta">${escapeHtml(o.user_name || '-')} · courier ${escapeHtml(o.courier || '-')}${o.customer_name ? ` · ${escapeHtml(o.customer_name)}` : ''}${o.payment_method ? ` · ${escapeHtml(PAY_LABEL_EN[o.payment_method] || o.payment_method)}` : ''}</div>
         ${o.after_hours || o.outsourced ? `<div class="history-flags">
-          ${o.after_hours ? '<span class="order-flag flag-closed">🌙 บันทึกตอนร้านปิด</span>' : ''}
-          ${o.outsourced ? `<span class="order-flag flag-outsourced">🛒 ซื้อจากร้านอื่น: ${escapeHtml(o.outsourced)}</span>` : ''}
+          ${o.after_hours ? '<span class="order-flag flag-closed">' + ic('moon') + ' Saved while closed</span>' : ''}
+          ${o.outsourced ? `<span class="order-flag flag-outsourced">${ic('cart')} Bought from another shop: ${escapeHtml(o.outsourced)}</span>` : ''}
         </div>` : ''}
         <div class="history-summary">${escapeHtml(o.item_summary || '')}</div>
         <div class="history-detail" hidden>
           ${lines}
-          <div class="history-order-id">เลขที่ ${escapeHtml(String(o.order_id))}</div>
-          ${voided ? '' : `<button class="history-void-btn" data-void="${escapeHtml(String(o.order_id))}">ยกเลิกออเดอร์นี้</button>`}
+          <div class="history-order-id">No. ${escapeHtml(String(o.order_id))}</div>
+          ${voided ? '' : `<button class="history-void-btn" data-void="${escapeHtml(String(o.order_id))}">Void this order</button>`}
         </div>
       </div>`;
   });
@@ -1157,27 +1311,56 @@ function renderHistory() {
 }
 
 async function voidOrder(orderId) {
-  const ok = confirm('ยืนยันยกเลิกออเดอร์นี้?\nแถวในชีตจะไม่ถูกลบ แต่จะถูกทำเครื่องหมายว่า "ยกเลิก" และไม่ถูกนับเป็นยอดขาย/ค่าส่งอีก');
+  const ok = confirm('Void this order?\nThe row stays in the sheet but is marked void and no longer counts towards sales or courier pay.');
   if (!ok) return;
-  showToast('กำลังยกเลิก...');
+  showToast('Voiding...');
   try {
     const res = await apiPost('voidOrder', { store_id: state.currentStore.store_id, order_id: orderId });
     if (res.ok) {
-      showToast('ยกเลิกออเดอร์แล้ว (คืนสต็อกให้แล้ว)');
+      showToast('Order voided (stock returned)');
       loadOrders();
       loadCourierEarnings({ force: true }); // a voided order drops out of the totals
     } else {
-      showToast('ยกเลิกไม่สำเร็จ: ' + res.error);
+      showToast('Could not void: ' + res.error);
     }
   } catch (err) {
     console.error(err);
-    showToast('ยกเลิกไม่สำเร็จ ตรวจสอบการเชื่อมต่อ');
+    showToast('Could not void — check the connection');
   }
 }
 
 /* ---------------- Event bindings ---------------- */
 function bindEvents() {
   document.getElementById('btn-confirm-name').addEventListener('click', confirmNewUser);
+
+  document.getElementById('pay-methods').addEventListener('click', e => {
+    const b = e.target.closest('[data-pay]');
+    if (b) setPayMethod(b.dataset.pay);
+  });
+
+  // tablet layout: brand tabs, − / + / ✕ in the bill, courier buttons, PIN lock
+  document.getElementById('category-tabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-cat]');
+    if (b) setCategory(b.dataset.cat);
+  });
+  document.getElementById('summary-lines').addEventListener('click', e => {
+    const b = e.target.closest('[data-sum]');
+    if (!b) return;
+    const id = b.dataset.id;
+    if (b.dataset.sum === 'inc') changeQty(id, 1);
+    else if (b.dataset.sum === 'dec') changeQty(id, -1);
+    else if (b.dataset.sum === 'del') changeQty(id, -((state.cart[id] && state.cart[id].qty) || 0));
+  });
+  document.getElementById('courier-chips').addEventListener('click', e => {
+    const b = e.target.closest('[data-courier-id]');
+    if (!b) return;
+    state.pickedCourierId = b.dataset.courierId;
+    document.querySelectorAll('#courier-chips .courier-chip').forEach(c => c.classList.toggle('active', c === b));
+  });
+  document.getElementById('courier-earnings').addEventListener('click', async e => {
+    if (!e.target.closest('[data-unlock-earnings]')) return;
+    if (await ensureOwner('Enter the PIN to see courier earnings')) loadCourierEarnings({ force: true });
+  });
   document.getElementById('btn-store-pick-close').addEventListener('click', closeStorePick);
   document.getElementById('modal-store-pick').addEventListener('click', e => {
     if (e.target.id === 'modal-store-pick') closeStorePick(); // tap outside the box
@@ -1295,14 +1478,99 @@ function isOwnerUser() {
   return perm === 'owner' || perm === 'admin'; // same rule as isOwner_ in Code.gs
 }
 
+/* ---------------- Owner PIN (shop tablet) ----------------
+ * The tablet (permission "Store") gets owner powers only for 5 minutes after
+ * the owner types the PIN. The server checks the PIN and hands back a token;
+ * the token is what every owner request carries (the PIN never is stored).
+ * sessionStorage, namespaced by environment, so dashboard.html in the same tab
+ * picks it up and it is gone when the tab closes. */
+const PIN_KEY = 'pos_pin_' + ((window.POS_CONFIG && POS_CONFIG.ENV) || 'x');
+function pinToken() {
+  try {
+    const p = JSON.parse(sessionStorage.getItem(PIN_KEY) || 'null');
+    return p && p.exp > Date.now() ? p.token : '';
+  } catch (e) { return ''; }
+}
+function clearPin() { try { sessionStorage.removeItem(PIN_KEY); } catch (e) { /* ignore */ } }
+// auto-lock: when the 5 minutes are up, put the 🔒 back and hide the courier money again
+setInterval(() => {
+  if (!state.storeDevice) return;
+  let p = null;
+  try { p = JSON.parse(sessionStorage.getItem(PIN_KEY) || 'null'); } catch (e) { /* ignore */ }
+  if (!p || p.exp > Date.now()) return;
+  clearPin();
+  updateDrawer();
+  if (!document.getElementById('courier-earnings').hidden) renderEarningsLocked();
+  document.getElementById('modal-earning').classList.remove('active');
+}, 5000);
+function hasOwnerRights() { return isOwnerUser() || (state.storeDevice && !!pinToken()); }
+
+/** Resolves true when the user may do an owner thing right now (asks for the PIN on the tablet). */
+async function ensureOwner(why) {
+  if (isOwnerUser()) return true;
+  if (!state.storeDevice) { showToast('Owner only'); return false; }
+  if (pinToken()) return true;
+  return askPin(why);
+}
+
+function askPin(why) {
+  return new Promise(resolve => {
+    const modal = document.getElementById('modal-pin');
+    let digits = '';
+    let busy = false;
+    const dots = () => document.querySelectorAll('#pin-dots i').forEach((d, i) => d.classList.toggle('on', i < digits.length));
+    const msg = t => { document.getElementById('pin-msg').textContent = t || ''; };
+    document.getElementById('pin-sub').textContent = why || 'For the shop owner only';
+    msg(''); dots();
+    const done = ok => { modal.classList.remove('active'); pad.onclick = null; cancel.onclick = null; document.removeEventListener('keydown', onKey); resolve(ok); };
+    const submit = async () => {
+      if (busy || digits.length < 4) { if (digits.length < 4) msg('PIN needs at least 4 digits'); return; }
+      busy = true; msg('Checking...');
+      try {
+        const res = await apiPost('verifyOwnerPin', { client_id: state.clientId, pin: digits }, { timeoutMs: 25000, retries: 1 });
+        if (res.ok && res.pin_token) {
+          sessionStorage.setItem(PIN_KEY, JSON.stringify({ token: res.pin_token, exp: Date.now() + (res.expires_in || 300) * 1000 - 5000 }));
+          updateDrawer();
+          done(true);
+        } else if (res.ok && res.owner) { done(true); }
+        else { digits = ''; dots(); msg(res.error || 'Wrong PIN'); modal.querySelector('.pin-box').classList.add('shake'); setTimeout(() => modal.querySelector('.pin-box').classList.remove('shake'), 400); }
+      } catch (err) { msg('Could not check the PIN: ' + (err.message || err)); }
+      busy = false;
+    };
+    const key = k => {
+      if (k === 'del') digits = digits.slice(0, -1);
+      else if (k === 'ok') { submit(); return; }
+      else if (/^\d$/.test(k) && digits.length < 6) digits += k;
+      msg(''); dots();
+      if (digits.length === 6) submit();
+    };
+    const pad = document.getElementById('pin-pad');
+    const cancel = document.getElementById('btn-pin-cancel');
+    const onKey = e => {
+      if (/^\d$/.test(e.key)) key(e.key);
+      else if (e.key === 'Backspace') key('del');
+      else if (e.key === 'Enter') key('ok');
+      else if (e.key === 'Escape') done(false);
+    };
+    pad.onclick = e => { const b = e.target.closest('[data-k]'); if (b) key(b.dataset.k); };
+    cancel.onclick = () => done(false);
+    document.addEventListener('keydown', onKey);
+    modal.classList.add('active');
+  });
+}
+
 function updateDrawer() {
   const nameEl = document.getElementById('drawer-name');
   if (!nameEl) return;
   nameEl.textContent = state.user ? state.user.name : '-';
-  document.getElementById('drawer-store').textContent = state.currentStore ? '🏪 ' + state.currentStore.name : 'ยังไม่ได้เลือกร้าน';
+  document.getElementById('drawer-store').textContent = state.currentStore ? state.currentStore.name : 'No store selected';
   const av = document.getElementById('drawer-avatar');
   av.style.backgroundImage = state.user && state.user.avatar_url ? `url("${state.user.avatar_url}")` : '';
-  document.querySelectorAll('[data-owner-only]').forEach(el => (el.hidden = !isOwnerUser()));
+  // owner items: always for Owner/Admin; on the shop tablet too, behind the PIN (🔒)
+  document.querySelectorAll('[data-owner-only]').forEach(el => {
+    el.hidden = !(isOwnerUser() || state.storeDevice);
+    el.classList.toggle('locked', !!state.storeDevice && !pinToken());
+  });
   const current = (document.querySelector('.page.active') || {}).id;
   const pageOf = { stores: 'page-login', order: 'page-order', history: 'page-history', damage: 'page-damage', 'damage-report': 'page-damage-report' };
   document.querySelectorAll('.drawer-nav [data-nav]').forEach(b => b.classList.toggle('current', pageOf[b.dataset.nav] === current));
@@ -1325,17 +1593,17 @@ function closeDrawer() {
 
 function requireStore() {
   if (state.currentStore) return true;
-  showToast('เลือกร้านก่อน');
+  showToast('Pick a store first');
   showPage('page-login');
   return false;
 }
 
-const NAV_LABEL = { order: 'บันทึกออเดอร์', history: 'ดูประวัติออเดอร์', damage: 'แจ้งสินค้าเสียหาย', 'damage-report': 'ดูรายงานสินค้าเสียหาย' };
+const NAV_LABEL = { order: 'take an order', history: 'see the order history', damage: 'report damage', 'damage-report': 'see damage reports' };
 
 /** No store chosen yet: ask which one in a popup, then carry on to `target`. */
 function askStoreThen(target) {
   if (!state.stores || !state.stores.length) { requireStore(); return; }
-  document.getElementById('store-pick-sub').textContent = `ต้องการ${NAV_LABEL[target] || ''}ของร้านไหน?`;
+  document.getElementById('store-pick-sub').textContent = `Which store do you want to ${NAV_LABEL[target] || 'open'} for?`;
   const grid = document.getElementById('store-pick-grid');
   grid.innerHTML = '';
   state.stores.forEach(store => {
@@ -1365,7 +1633,10 @@ function closeStorePick() {
 function navTo(target) {
   closeDrawer();
   if (target === 'stores') { showPage('page-login'); loadCourierEarnings(); return; }
-  if (target === 'dashboard') { window.location.href = 'dashboard.html'; return; }
+  if (target === 'dashboard') {
+    ensureOwner('Enter the PIN to open the Dashboard').then(ok => { if (ok) window.location.href = 'dashboard.html'; });
+    return;
+  }
   if (target === 'back') { goBack(); return; }
   if (!state.currentStore) { askStoreThen(target); return; }
   if (target === 'order') showPage('page-order');
@@ -1381,7 +1652,8 @@ function navTo(target) {
  *  set is reported as its single packs. Nothing touches stock until
  *  the owner approves the report in the dashboard.
  * ================================================================ */
-const DAMAGE_REASONS = ['แตก / รั่ว', 'หมดอายุ', 'บุบ / ฉลากเสีย', 'หาย', 'อื่นๆ'];
+const DAMAGE_REASONS = ['แตก / รั่ว', 'หมดอายุ', 'บุบ / ฉลากเสีย', 'หาย', 'อื่นๆ']; // stored in the sheet as-is
+const DAMAGE_REASON_EN = { 'แตก / รั่ว': 'Broken / leaking', 'หมดอายุ': 'Expired', 'บุบ / ฉลากเสีย': 'Dented / bad label', 'หาย': 'Missing', 'อื่นๆ': 'Other' };
 state.damageCart = {};     // item_id -> qty
 state.damageReasons = []; // several can be ticked
 state.damagePhoto = null;  // { base64, mime, dataUrl }
@@ -1401,7 +1673,7 @@ function damageItems() {
 
 function openDamage() {
   rememberBack();
-  document.getElementById('damage-store-name').textContent = 'แจ้งเสียหาย · ' + state.currentStore.name;
+  document.getElementById('damage-store-name').textContent = 'Report damage · ' + state.currentStore.name;
   showPage('page-damage');
   renderDamageGrid();
   renderDamageReasons();
@@ -1425,7 +1697,7 @@ function renderDamageGrid() {
           <button class="stepper-btn" data-dmg-action="inc" data-dmg-id="${escapeHtml(item.item_id)}">+</button>
         </div>
       </div>`;
-  }).join('') || '<div class="history-empty">ร้านนี้ยังไม่มีสินค้า</div>';
+  }).join('') || '<div class="history-empty">This store has no products yet</div>';
 }
 
 function changeDamageQty(itemId, delta) {
@@ -1442,19 +1714,19 @@ function changeDamageQty(itemId, delta) {
 
 function renderDamageReasons() {
   document.getElementById('damage-reasons').innerHTML = DAMAGE_REASONS.map(r =>
-    `<button type="button" class="reason-chip${state.damageReasons.includes(r) ? ' active' : ''}" aria-pressed="${state.damageReasons.includes(r)}" data-reason="${escapeHtml(r)}">${state.damageReasons.includes(r) ? '✓ ' : ''}${escapeHtml(r)}</button>`).join('');
+    `<button type="button" class="reason-chip${state.damageReasons.includes(r) ? ' active' : ''}" aria-pressed="${state.damageReasons.includes(r)}" data-reason="${escapeHtml(r)}">${state.damageReasons.includes(r) ? ic('check') + ' ' : ''}${escapeHtml(DAMAGE_REASON_EN[r] || r)}</button>`).join('');
 }
 
 function renderDamageSummary() {
   const el = document.getElementById('damage-summary');
   const ids = Object.keys(state.damageCart);
   if (!ids.length) {
-    el.innerHTML = '<div class="summary-empty">ยังไม่ได้เลือกสินค้า</div>';
+    el.innerHTML = '<div class="summary-empty">No items yet</div>';
     return;
   }
   el.innerHTML = ids.map(id => {
     const it = state.inventory.find(i => String(i.item_id) === id) || { item_name: id };
-    return `<div class="summary-line"><span class="summary-line-name">${escapeHtml(it.item_name)}</span><span class="summary-line-amt">${state.damageCart[id]} แพ็ค</span></div>`;
+    return `<div class="summary-line"><span class="summary-line-name">${escapeHtml(it.item_name)}</span><span class="summary-line-amt">${state.damageCart[id]} packs</span></div>`;
   }).join('');
 }
 
@@ -1467,7 +1739,7 @@ async function prepareDamagePhoto(file) {
     out = await resizeImageFile(file, dim, q);
     if (out.base64.length < 45000) break;
   }
-  if (!out || out.base64.length >= 45000) throw new Error('รูปใหญ่เกินไป');
+  if (!out || out.base64.length >= 45000) throw new Error('Photo too large');
   out.dataUrl = `data:${out.mime};base64,${out.base64}`;
   return out;
 }
@@ -1478,17 +1750,150 @@ async function handleDamagePhoto(file) {
     state.damagePhoto = await prepareDamagePhoto(file);
     document.getElementById('damage-photo-img').src = state.damagePhoto.dataUrl;
     document.getElementById('damage-photo-preview').hidden = false;
-    document.getElementById('btn-damage-photo').textContent = '📷 เปลี่ยนรูป';
+    document.getElementById('btn-damage-photo').innerHTML = ic('camera') + ' Change photo';
   } catch (err) {
-    showToast('ใช้รูปนี้ไม่ได้ ลองถ่ายใหม่');
+    showToast('Cannot use this photo — try another');
   }
+}
+
+/* ---------------- In-app camera ----------------
+ * Chrome/Edge on Windows ignore the camera hint on <input type="file"> and only
+ * show the file picker, so on the shop tablet (and computers) the photo is taken
+ * here with getUserMedia. The shot goes through the same shrink step as a file. */
+const camera = { stream: null, deviceId: localStorage.getItem('pos_camera_id') || '', blob: null, url: '' };
+const REAR_CAM = /back|rear|environment|world|หลัง/i;
+
+function useInAppCamera() {
+  const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); // iPadOS reports as a Mac
+  return !mobile && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+}
+
+function stopCameraStream() {
+  if (camera.stream) camera.stream.getTracks().forEach(t => t.stop());
+  camera.stream = null;
+}
+
+function cameraView(mode, msg) {
+  document.getElementById('camera-video').hidden = mode !== 'live';
+  document.getElementById('camera-shot').hidden = mode !== 'review';
+  document.getElementById('camera-live').hidden = mode === 'review';
+  document.getElementById('camera-review').hidden = mode !== 'review';
+  document.getElementById('btn-camera-snap').disabled = mode !== 'live';
+  const m = document.getElementById('camera-msg');
+  m.hidden = !msg;
+  m.textContent = msg || '';
+}
+
+async function startCamera() {
+  if (camera.url) { URL.revokeObjectURL(camera.url); camera.url = ''; }
+  camera.blob = null;
+  stopCameraStream();
+  cameraView('loading', 'Starting camera...');
+  try {
+    camera.stream = await openCameraStream(camera.deviceId);
+  } catch (err) {
+    // no permission or no camera: fall back to picking a file
+    closeCamera();
+    showToast(err && err.name === 'NotAllowedError'
+      ? 'Camera blocked — allow it in the browser, or choose a file'
+      : 'No camera found — choose a file');
+    document.getElementById('input-damage-photo').click();
+    return;
+  }
+  // Windows tablets ignore facingMode, so cameras are told apart by their names
+  // (only readable once permission is granted): the first time, move to the rear one.
+  let cams = [];
+  try { cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput'); } catch (e) { /* none listed */ }
+  camera.cams = cams;
+  if (!camera.deviceId && cams.length > 1) {
+    const rear = cams.find(c => REAR_CAM.test(c.label));
+    if (rear && rear.deviceId !== currentCameraId()) {
+      stopCameraStream();
+      try { camera.stream = await openCameraStream(rear.deviceId); camera.deviceId = rear.deviceId; } catch (e) { camera.stream = await openCameraStream(''); }
+    }
+  }
+  const video = document.getElementById('camera-video');
+  video.srcObject = camera.stream;
+  try { await video.play(); } catch (e) { /* autoplay attribute covers it */ }
+  cameraView('live');
+  document.getElementById('btn-camera-switch').hidden = cams.length < 2;
+}
+
+function openCameraStream(deviceId) {
+  const size = { width: { ideal: 1280 }, height: { ideal: 960 } };
+  const video = deviceId
+    ? Object.assign({ deviceId: { exact: deviceId } }, size)
+    : Object.assign({ facingMode: { ideal: 'environment' } }, size);
+  return navigator.mediaDevices.getUserMedia({ video, audio: false }).catch(err => {
+    // a remembered camera that is gone (unplugged, new id): forget it and take any
+    if (deviceId && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError')) {
+      camera.deviceId = '';
+      localStorage.removeItem('pos_camera_id');
+      return navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: { ideal: 'environment' } }, size), audio: false });
+    }
+    throw err;
+  });
+}
+
+function currentCameraId() {
+  const track = camera.stream && camera.stream.getVideoTracks()[0];
+  return (track && track.getSettings && track.getSettings().deviceId) || '';
+}
+
+/** Next camera in the list; the choice is remembered on this device. */
+function switchCamera() {
+  const cams = camera.cams || [];
+  if (cams.length < 2) return;
+  const cur = currentCameraId() || camera.deviceId;
+  const i = cams.findIndex(c => c.deviceId === cur);
+  camera.deviceId = cams[(i + 1) % cams.length].deviceId;
+  localStorage.setItem('pos_camera_id', camera.deviceId);
+  startCamera();
+}
+
+function openCamera() {
+  document.getElementById('modal-camera').classList.add('active');
+  startCamera();
+}
+
+function closeCamera() {
+  stopCameraStream();
+  if (camera.url) { URL.revokeObjectURL(camera.url); camera.url = ''; }
+  camera.blob = null;
+  document.getElementById('camera-video').srcObject = null;
+  document.getElementById('modal-camera').classList.remove('active');
+}
+
+function snapCamera() {
+  const video = document.getElementById('camera-video');
+  if (!video.videoWidth) return;
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  canvas.toBlob(blob => {
+    if (!blob) { showToast('Could not take the photo — try again'); return; }
+    camera.blob = blob;
+    camera.url = URL.createObjectURL(blob);
+    document.getElementById('camera-shot').src = camera.url;
+    stopCameraStream(); // the light goes off while reviewing
+    cameraView('review');
+  }, 'image/jpeg', 0.9);
+}
+
+async function useCameraShot() {
+  if (!camera.blob) return;
+  const file = new File([camera.blob], 'camera.jpg', { type: 'image/jpeg' });
+  closeCamera();
+  await handleDamagePhoto(file);
 }
 
 function clearDamagePhoto() {
   state.damagePhoto = null;
   document.getElementById('input-damage-photo').value = '';
   document.getElementById('damage-photo-preview').hidden = true;
-  document.getElementById('btn-damage-photo').textContent = '📷 ถ่ายรูป / เลือกรูป';
+  document.getElementById('btn-damage-photo').innerHTML = ic('camera') + ' Take photo';
 }
 
 function resetDamageForm() {
@@ -1505,8 +1910,8 @@ async function submitDamage(retryPayload) {
   let payload = retryPayload;
   if (!payload) {
     const items = Object.keys(state.damageCart).map(id => ({ item_id: id, qty: state.damageCart[id] }));
-    if (!items.length) { showToast('เลือกสินค้าที่เสียหายก่อน'); return; }
-    if (!state.damageReasons.length) { showToast('เลือกสาเหตุอย่างน้อย 1 อย่าง'); return; }
+    if (!items.length) { showToast('Pick the damaged items first'); return; }
+    if (!state.damageReasons.length) { showToast('Pick at least one reason'); return; }
     payload = {
       store_id: state.currentStore.store_id,
       client_id: state.clientId,
@@ -1525,10 +1930,10 @@ async function submitDamage(retryPayload) {
 
   const btn = document.getElementById('btn-damage-submit');
   btn.disabled = true;
-  btn.innerHTML = '<span class="spinner spinner-btn"></span>กำลังส่ง...';
+  btn.innerHTML = '<span class="spinner spinner-btn"></span>Sending...';
   try {
     const res = await apiPost('reportDamage', payload, { timeoutMs: 40000, retries: 2 });
-    if (!res.ok) throw new Error(res.error || 'ส่งไม่สำเร็จ');
+    if (!res.ok) throw new Error(res.error || 'Not sent');
     state.lastDamageSubmit = null;
     resetDamageForm();
     showDamageResult(true, res, payload);
@@ -1536,25 +1941,25 @@ async function submitDamage(retryPayload) {
     showDamageResult(false, { error: err.message || String(err) }, payload);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'ส่งรายงานสินค้าเสียหาย';
+    btn.textContent = 'Send damage report';
   }
 }
 
 function showDamageResult(ok, res, payload) {
   const icon = document.getElementById('damage-result-icon');
-  icon.textContent = ok ? '✓' : '✕';
+  icon.innerHTML = ok ? ic('check') : ic('x');
   icon.className = 'result-icon ' + (ok ? 'ok' : 'fail');
-  document.getElementById('damage-result-title').textContent = ok ? (res.duplicate ? 'รายงานนี้ส่งไปแล้ว' : 'ส่งรายงานแล้ว') : 'ส่งไม่สำเร็จ';
+  document.getElementById('damage-result-title').textContent = ok ? (res.duplicate ? 'Already sent' : 'Report sent') : 'Not sent';
   document.getElementById('damage-result-sub').textContent = ok
-    ? 'รอเจ้าของร้านตรวจและยืนยัน (ยังไม่ตัดสต็อก)'
-    : 'ข้อมูลที่กรอกยังอยู่ครบ กดลองอีกครั้งได้เลย ไม่ส่งซ้ำ';
+    ? 'Waiting for the owner to check it (stock not deducted yet)'
+    : 'Everything you entered is still here. Tap Send again — it will not be sent twice.';
   const lines = (payload.items || []).map(it => {
     const inv = state.inventory.find(i => String(i.item_id) === String(it.item_id)) || { item_name: it.item_id };
-    return `<div class="result-line"><span>${escapeHtml(inv.item_name)}</span><b>${it.qty} แพ็ค</b></div>`;
+    return `<div class="result-line"><span>${escapeHtml(inv.item_name)}</span><b>${it.qty} packs</b></div>`;
   }).join('');
   document.getElementById('damage-result-detail').innerHTML = ok
-    ? `${lines}<div class="result-line"><span>สาเหตุ</span><b>${escapeHtml(payload.reason)}</b></div>${payload.photo_base64 ? '<div class="result-line"><span>รูป</span><b>แนบแล้ว</b></div>' : ''}`
-    : `<div class="result-error">${escapeHtml(String(res.error || 'ไม่ทราบสาเหตุ'))}</div>`;
+    ? `${lines}<div class="result-line"><span>Reason</span><b>${escapeHtml(payload.reason)}</b></div>${payload.photo_base64 ? '<div class="result-line"><span>Photo</span><b>Attached</b></div>' : ''}`
+    : `<div class="result-error">${escapeHtml(String(res.error || 'Unknown error'))}</div>`;
   document.getElementById('btn-damage-result-retry').hidden = ok;
   document.getElementById('modal-damage-result').classList.add('active');
 }
@@ -1564,14 +1969,14 @@ function showDamageResult(ok, res, payload) {
  * ================================================================ */
 function openDamageReport() {
   rememberBack();
-  document.getElementById('damage-report-store-name').textContent = 'รายงานเสียหาย · ' + state.currentStore.name;
+  document.getElementById('damage-report-store-name').textContent = 'Damage reports · ' + state.currentStore.name;
   showPage('page-damage-report');
   loadDamageReports();
 }
 
 async function loadDamageReports() {
   const list = document.getElementById('damage-list');
-  list.innerHTML = loadingHtml('กำลังโหลดรายงาน...');
+  list.innerHTML = loadingHtml('Loading reports...');
   document.getElementById('damage-stats').innerHTML = '';
   try {
     const res = await apiGet('getDamageReports', { client_id: state.clientId, store_id: state.currentStore.store_id });
@@ -1579,15 +1984,15 @@ async function loadDamageReports() {
     state.damageReports = res.reports || [];
     renderDamageReports();
   } catch (err) {
-    list.innerHTML = '<div class="history-empty">โหลดรายงานไม่สำเร็จ — กด ⟳ อีกครั้ง</div>';
+    list.innerHTML = '<div class="history-empty">Could not load reports — tap reload</div>';
   }
 }
 
 const DAMAGE_STATUS = {
-  'รอตรวจ': { cls: 'pending', label: '⏳ รอตรวจ' },
-  'บันทึกแล้ว': { cls: 'ok', label: '✓ ยืนยันแล้ว' },
-  'ไม่อนุมัติ': { cls: 'void', label: '✕ ไม่อนุมัติ' },
-  'ยกเลิก': { cls: 'void', label: '✕ ยกเลิก' },
+  'รอตรวจ': { cls: 'pending', label: 'Pending' },
+  'บันทึกแล้ว': { cls: 'ok', label: 'Confirmed' },
+  'ไม่อนุมัติ': { cls: 'void', label: 'Rejected' },
+  'ยกเลิก': { cls: 'void', label: 'Cancelled' },
 };
 
 function renderDamageReports() {
@@ -1598,12 +2003,12 @@ function renderDamageReports() {
   const sum = list => list.reduce((s, r) => s + Number(r.qty || 0), 0);
   const pending = rows.filter(r => r.status === 'รอตรวจ').length;
   document.getElementById('damage-stats').innerHTML = `
-    <div class="history-stat"><span>วันนี้</span><b>${sum(counted.filter(r => r.timestamp.slice(0, 10) === today))} แพ็ค</b></div>
-    <div class="history-stat"><span>30 วัน</span><b>${sum(counted)} แพ็ค</b></div>
-    <div class="history-stat"><span>รอตรวจ</span><b>${pending} รายการ</b></div>`;
+    <div class="history-stat"><span>Today</span><b>${sum(counted.filter(r => r.timestamp.slice(0, 10) === today))} packs</b></div>
+    <div class="history-stat"><span>30 days</span><b>${sum(counted)} packs</b></div>
+    <div class="history-stat"><span>Pending</span><b>${pending}</b></div>`;
 
   if (!rows.length) {
-    listEl.innerHTML = `<div class="history-empty">${state.damageScope === 'mine' ? 'คุณยังไม่เคยแจ้งในร้านนี้ (30 วัน)' : 'ยังไม่มีรายงานใน 30 วันที่ผ่านมา'}</div>`;
+    listEl.innerHTML = `<div class="history-empty">${state.damageScope === 'mine' ? 'You have not reported anything here (30 days)' : 'No reports in the last 30 days'}</div>`;
     return;
   }
 
@@ -1623,7 +2028,7 @@ function renderDamageReports() {
     const date = r.timestamp.slice(0, 10);
     if (date !== lastDate) {
       lastDate = date;
-      html += `<div class="history-date">${escapeHtml(date === today ? 'วันนี้ · ' + date : date)}</div>`;
+      html += `<div class="history-date">${escapeHtml(date === today ? 'Today · ' + date : date)}</div>`;
     }
     const lines = g.lines.map(l => {
       const st = DAMAGE_STATUS[l.status] || { cls: 'pending', label: l.status };
@@ -1634,9 +2039,9 @@ function renderDamageReports() {
         <div class="history-card-head">
           <span class="history-time">${escapeHtml(r.timestamp.slice(11, 16))}</span>
           <span class="damage-reason">${escapeHtml(r.reason || '')}</span>
-          ${g.lines.some(l => l.has_photo) ? `<button class="damage-photo-btn" data-photo="${escapeHtml(r.damage_id)}" data-report="${escapeHtml(g.key)}">📷 รูป</button>` : ''}
+          ${g.lines.some(l => l.has_photo) ? `<button class="damage-photo-btn" data-photo="${escapeHtml(r.damage_id)}" data-report="${escapeHtml(g.key)}">${ic('camera')} Photo</button>` : ''}
         </div>
-        <div class="history-meta">แจ้งโดย ${escapeHtml(r.user_name || '-')}${r.mine ? ' (คุณ)' : ''}${r.note ? ' · ' + escapeHtml(r.note) : ''}</div>
+        <div class="history-meta">Reported by ${escapeHtml(r.user_name || '-')}${r.mine ? ' (you)' : ''}${r.note ? ' · ' + escapeHtml(r.note) : ''}</div>
         ${lines}
       </div>`;
   });
@@ -1648,7 +2053,7 @@ async function showDamagePhoto(damageId, reportKey) {
   const img = document.getElementById('photo-view');
   const status = document.getElementById('photo-view-status');
   img.removeAttribute('src');
-  status.innerHTML = '<span class="loading-row"><span class="spinner"></span>กำลังโหลดรูป...</span>';
+  status.innerHTML = '<span class="loading-row"><span class="spinner"></span>Loading photo...</span>';
   modal.classList.add('active');
   try {
     let uri = state.damagePhotoCache[reportKey];
@@ -1660,7 +2065,7 @@ async function showDamagePhoto(damageId, reportKey) {
     img.src = uri;
     status.textContent = '';
   } catch (err) {
-    status.textContent = 'โหลดรูปไม่สำเร็จ';
+    status.textContent = 'Could not load the photo';
   }
 }
 
@@ -1695,7 +2100,19 @@ function bindDrawerAndDamage() {
     if (i > -1) state.damageReasons.splice(i, 1); else state.damageReasons.push(r);
     renderDamageReasons();
   });
-  document.getElementById('btn-damage-photo').addEventListener('click', () => document.getElementById('input-damage-photo').click());
+  document.getElementById('btn-damage-photo').addEventListener('click', () => {
+    // phones/iPads: their own camera app via the file input; Windows tablet: in-app camera
+    if (useInAppCamera()) openCamera(); else document.getElementById('input-damage-photo').click();
+  });
+  document.getElementById('btn-camera-snap').addEventListener('click', snapCamera);
+  document.getElementById('btn-camera-retake').addEventListener('click', () => startCamera());
+  document.getElementById('btn-camera-use').addEventListener('click', useCameraShot);
+  document.getElementById('btn-camera-cancel').addEventListener('click', closeCamera);
+  document.getElementById('btn-camera-switch').addEventListener('click', switchCamera);
+  document.getElementById('btn-camera-file').addEventListener('click', () => {
+    closeCamera();
+    document.getElementById('input-damage-photo').click();
+  });
   document.getElementById('input-damage-photo').addEventListener('change', e => handleDamagePhoto(e.target.files[0]));
   document.getElementById('btn-damage-photo-remove').addEventListener('click', clearDamagePhoto);
   document.getElementById('btn-damage-submit').addEventListener('click', () => submitDamage());
@@ -1737,7 +2154,7 @@ function bindDrawerAndDamage() {
  *  Which unpaid orders make up a courier's total, line by line:
  *  sale − cost = margin × rate. Riders can open only their own.
  * ================================================================ */
-const SKIP_LABEL = { no_cost: 'ไม่นับ (ยังไม่มีต้นทุน)', outsourced: 'ไม่นับ (ซื้อจากร้านอื่น)' };
+const SKIP_LABEL = { no_cost: 'Not counted (no cost price)', outsourced: 'Not counted (bought elsewhere)' };
 
 function fmtBaht(n) {
   return Number(n || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1745,37 +2162,37 @@ function fmtBaht(n) {
 
 async function showEarningDetail(courier) {
   const modal = document.getElementById('modal-earning');
-  document.getElementById('earning-title').textContent = 'ค่าส่ง · ' + courier;
-  document.getElementById('earning-sub').innerHTML = '<span class="loading-row"><span class="spinner"></span>กำลังโหลด...</span>';
+  document.getElementById('earning-title').textContent = 'Earnings · ' + courier;
+  document.getElementById('earning-sub').innerHTML = '<span class="loading-row"><span class="spinner"></span>Loading...</span>';
   document.getElementById('earning-body').innerHTML = '';
   modal.classList.add('active');
   try {
-    const res = await apiGet('getCourierEarningDetail', { client_id: state.clientId, courier });
-    if (!res.ok) throw new Error(res.error || 'โหลดไม่สำเร็จ');
+    const res = await apiGet('getCourierEarningDetail', { client_id: state.clientId, courier, pin_token: pinToken() });
+    if (!res.ok) throw new Error(res.error || 'Could not load');
     // riders see which orders and how much each paid — not the sale/cost maths
     document.getElementById('earning-sub').textContent = '';
     document.getElementById('earning-body').innerHTML = res.orders.map(o => `
       <div class="earning-order">
         <div class="earning-order-head">
-          <span>${escapeHtml(`${o.timestamp.slice(8, 10)}/${o.timestamp.slice(5, 7)} ${o.timestamp.slice(11, 16)}`)} · ${escapeHtml(o.customer_name || 'ลูกค้าหน้าร้าน')}</span>
+          <span>${escapeHtml(`${o.timestamp.slice(8, 10)}/${o.timestamp.slice(5, 7)} ${o.timestamp.slice(11, 16)}`)} · ${escapeHtml(o.customer_name || 'Walk-in customer')}</span>
           <b>${fmtBaht(o.commission)}</b>
         </div>
         ${o.lines.map(l => `
           <div class="earning-line">
             <span>${escapeHtml(l.item_name)} ×${escapeHtml(String(l.qty))}</span>
-            ${l.skipped ? `<span class="muted">${SKIP_LABEL[l.skipped] || 'ไม่นับ'}</span>` : ''}
+            ${l.skipped ? `<span class="muted">${SKIP_LABEL[l.skipped] || 'Not counted'}</span>` : ''}
           </div>`).join('')}
-      </div>`).join('') || '<div class="history-empty">ไม่มีออเดอร์ค้างจ่าย</div>';
+      </div>`).join('') || '<div class="history-empty">No unpaid orders</div>';
     if (res.orders.length) {
       const total = res.total != null ? res.total : res.orders.reduce((s, o) => s + (o.commission || 0), 0);
       document.getElementById('earning-body').insertAdjacentHTML('beforeend', `
         <div class="earning-total">
-          <span>รวม ${res.orders.length} ออเดอร์</span>
+          <span>Total · ${res.orders.length} orders</span>
           <b>${fmtBaht(total)}</b>
         </div>`);
     }
   } catch (err) {
-    document.getElementById('earning-sub').textContent = 'โหลดไม่สำเร็จ: ' + (err.message || err);
+    document.getElementById('earning-sub').textContent = 'Could not load: ' + (err.message || err);
   }
 }
 
