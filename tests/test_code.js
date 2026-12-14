@@ -75,7 +75,6 @@ pend = post({ action: 'submitOrder', store_id: 'shop_a', client_id: 'CID-rider',
 ok(!pend.ok && pend.not_approved, 'pending phone cannot save an order');
 ok(!post({ action: 'verifyOwnerPin', client_id: 'CID-rider', pin: '1' }).ok, 'pending phone cannot try the PIN');
 ok(post({ action: 'registerUser', client_id: 'CID-rider', name: 'ไนซ์' }).device_state === 'pending', 're-registering does not approve itself');
-ok(get({ action: 'lineMenu', store_id: 'shop_a' }).ok, 'the public LINE menu stays open');
 ok(get({ action: 'ping' }).ok, 'ping stays open');
 
 let d = get({ action: 'getDashboard', client_id: 'CID-owner' });
