@@ -1363,7 +1363,7 @@ function renderHistory() {
     }
 
     const voided = isVoided(o);
-    const replaced = voided && String(o.edit_note || '').indexOf('แก้เป็น') === 0;
+    const replaced = voided && /^(แก้เป็น|Replaced by)/.test(String(o.edit_note || ''));
     const replacedBy = replaced ? (String(o.edit_note).match(/ORD-[\w-]+/) || [''])[0] : '';
     const editable = !voided && canEditOrder(o);
     const lines = (o.items || []).map(it => `
@@ -1399,7 +1399,7 @@ function renderHistory() {
           <div class="history-order-id">No. ${oid}</div>
           ${replacedBy ? `<button type="button" class="history-link" data-goto="${escapeHtml(replacedBy)}">Replaced by the new order ${escapeHtml(replacedBy)} →</button>` : ''}
           ${o.edited_from ? `<button type="button" class="history-link" data-goto="${escapeHtml(o.edited_from)}">← Replaces the old order ${escapeHtml(o.edited_from)}</button>` : ''}
-          ${o.edit_note ? `<div class="history-edit-note">${escapeHtml(o.edit_note)}</div>` : ''}
+          ${o.edit_note ? `<div class="history-edit-note">${escapeHtml(editNoteText(o.edit_note))}</div>` : ''}
           ${!voided && o.edit_lock === 'paid' ? `<div class="history-edit-note">${ic('lock')} Courier already paid — only the payment method can be changed</div>` : ''}
           ${!voided && o.edit_lock === 'line' ? `<div class="history-edit-note">${ic('lock')} LINE order — only the payment method can be changed</div>` : ''}
           ${voided ? '' : `<div class="history-detail-btns">
@@ -1482,6 +1482,17 @@ function bindHistorySwipe() {
   document.addEventListener('pointerdown', e => {
     if (!e.target.closest('#history-list .swipe-row.open')) setSwipe(null, false);
   });
+}
+
+/** Edit notes are English since 2026-12-17; older rows hold the Thai wording. */
+function editNoteText(note) {
+  const s = String(note || '');
+  const pay = v => ({ 'โอน': 'Transfer', 'เงินสด': 'Cash' }[v] || 'Not set');
+  let m = s.match(/^เปลี่ยนวิธีจ่าย (\S+) → (\S+) โดย (.*) (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)$/);
+  if (m) return `Payment changed: ${pay(m[1])} → ${pay(m[2])} · by ${m[3]} · ${m[4]}`;
+  m = s.match(/^แก้เป็น (\S+) โดย (.*) (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)$/);
+  if (m) return `Replaced by ${m[1]} · by ${m[2]} · ${m[3]}`;
+  return s;
 }
 
 /** Jump from a replaced order to its replacement (and back): open it and flash it. */
@@ -2545,7 +2556,7 @@ async function showEarningDetail(courier) {
         </div>
         ${o.lines.map(l => `
           <div class="earning-line">
-            <span>${escapeHtml(l.item_name)} ×${escapeHtml(String(l.qty))}</span>
+            <span>${escapeHtml(l.item_name)} ×${escapeHtml(String(l.qty))}${l.outsourced ? ' <span class="muted">(bought elsewhere)</span>' : ''}</span>
             ${l.skipped ? `<span class="muted">${SKIP_LABEL[l.skipped] || 'Not counted'}</span>` : ''}
           </div>`).join('')}
       </div>`).join('') || '<div class="history-empty">No unpaid orders</div>';
