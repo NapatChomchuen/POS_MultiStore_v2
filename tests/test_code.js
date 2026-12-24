@@ -205,6 +205,22 @@ env.ctx.PropertiesService.getScriptProperties().setProperty('LINEJS_HEARTBEAT', 
 api.hourlyHealthCheck();
 ok(env.mails.length === 0, 'staging never emails the owner');
 
+console.log('10b. LineJs pictures');
+const JPG = '/9j/' + 'A'.repeat(600000);
+const up = own('lineJsCommand', { cmd: 'set_image', payload: { target: 'menu (1).png', name: 'ใหม่.png', image_base64: JPG } });
+ok(up.ok, '600 KB picture accepted');
+const imgCell = sheetObjs('LineJsCommands').pop().payload_json;
+ok(imgCell.length < 500 && !imgCell.includes('AAAA'), 'the picture itself never goes into the sheet');
+const s4 = post({ action: 'lineJsSync', secret: props.LINEJS_SECRET });
+const imgCmd = s4.commands.find(c => c.cmd === 'set_image');
+ok(imgCmd && imgCmd.payload.target === 'menu (1).png' && imgCmd.payload.name === 'ใหม่.png', 'sync hands over the picture command');
+ok(post({ action: 'lineJsImage', secret: props.LINEJS_SECRET, image_key: imgCmd.payload.image_key }).image_base64 === JPG, 'LineJs downloads exactly the same picture');
+ok(post({ action: 'lineJsImage', secret: 'wrong', image_key: imgCmd.payload.image_key }).error === 'unauthorized', 'picture refused without the secret');
+ok(!post({ action: 'lineJsImage', secret: props.LINEJS_SECRET, image_key: 'dash_v2' }).ok, 'other cache entries cannot be read this way');
+ok(!own('lineJsCommand', { cmd: 'set_image', payload: { image_base64: '/9j/' + 'A'.repeat(900001) } }).ok, 'oversized picture refused');
+ok(!own('lineJsCommand', { cmd: 'set_image', payload: { image_base64: 'iVBORw0KGgo=' } }).ok, 'non-JPEG refused');
+ok(!post({ action: 'lineJsCommand', client_id: 'CID-nobody', cmd: 'delete_image', payload: { name: 'x' } }).ok, 'strangers cannot change pictures');
+
 console.log('11. archiving keeps unpaid orders');
 const old = api.ymdOffset_(-120);
 oldA.appendRow(['ORD-old-paid', old + ' 09:00:00', 'shop_a', '', '', '', '', '', '', '[]', '', 50, 'ไนซ์', 'บันทึกแล้ว', true, '']);

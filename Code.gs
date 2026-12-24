@@ -614,7 +614,8 @@ const DAILY_HEADERS = ['date', 'store_id', 'dim', 'key', 'label', 'orders', 'qty
 const DAILY_FIELDS = ['orders', 'qty', 'revenue', 'cost', 'revenue_costed', 'after_hours', 'outsourced', 'voided'];
 const ERRORS_HEADERS = ['timestamp', 'where', 'message', 'stack', 'extra'];
 const LINEJS_CMD_HEADERS = ['cmd_id', 'created_at', 'cmd', 'payload_json', 'status', 'result', 'done_at', 'user_name'];
-const LINEJS_COMMANDS = ['run_now', 'stop', 'set_config', 'set_text'];
+const LINEJS_COMMANDS = ['run_now', 'stop', 'set_config', 'set_text', 'set_image', 'delete_image'];
+const LINEJS_IMAGE_MAX = 900000; // base64 characters; cachePutBig_ holds at most 1,000,000
 
 const DAY_NAMES_TH = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
 const DASH_CACHE_KEY = 'dash_v2';
@@ -2477,13 +2478,41 @@ function saveHoliday_(ss, body, remove) {
 function lineJsCommand_(ss, body, user) {
   const cmd = String(body.cmd || '');
   if (LINEJS_COMMANDS.indexOf(cmd) === -1) return { ok: false, error: 'คำสั่งไม่ถูกต้อง' };
+  let payload = body.payload || {};
+  if (cmd === 'set_image') {
+    const stashed = stashLineJsImage_(payload);
+    if (!stashed.ok) return stashed;
+    payload = stashed.payload;
+  }
   return withLock_(() => {
     const sh = ensureTextSheet_(ss, SHEET_LINEJS_CMDS, LINEJS_CMD_HEADERS, ['cmd_id', 'created_at', 'done_at']);
     const cmdId = 'CMD-' + new Date().getTime();
-    appendObjects_(sh, [{ cmd_id: cmdId, created_at: nowIso_(), cmd: cmd, payload_json: JSON.stringify(body.payload || {}), status: 'pending', result: '', done_at: '', user_name: user.name }]);
+    appendObjects_(sh, [{ cmd_id: cmdId, created_at: nowIso_(), cmd: cmd, payload_json: JSON.stringify(payload), status: 'pending', result: '', done_at: '', user_name: user.name }]);
     invalidateDashboard_();
     return { ok: true, cmd_id: cmdId };
   });
+}
+
+/** set_image: the picture is far too big for a sheet cell, so it waits in the
+ *  script cache (40 min; commands expire after 30) and the command carries only
+ *  its key. LineJs collects it with `lineJsImage`. Nothing is kept afterwards. */
+function stashLineJsImage_(p) {
+  const b64 = String(p.image_base64 || '');
+  if (b64.slice(0, 4) !== '/9j/' || !/^[A-Za-z0-9+\/]+=*$/.test(b64)) return { ok: false, error: 'รูปไม่ถูกต้อง (ต้องเป็น JPEG)' };
+  if (b64.length > LINEJS_IMAGE_MAX) return { ok: false, error: 'รูปใหญ่เกินไป' };
+  const target = String(p.target || '').slice(0, 200); // '' = add, otherwise the picture to replace
+  const key = 'ljimg_' + Utilities.getUuid().replace(/-/g, '');
+  cachePutBig_(key, b64, 2400);
+  if (cacheGetBig_(key) !== b64) return { ok: false, error: 'พักรูปไว้ไม่สำเร็จ กรุณาลองใหม่' };
+  return { ok: true, payload: { target: target, name: String(p.name || '').slice(0, 100), image_key: key } };
+}
+
+function lineJsImage_(body) {
+  const secret = PropertiesService.getScriptProperties().getProperty('LINEJS_SECRET');
+  if (!secret || String(body.secret || '') !== secret) return { ok: false, error: 'unauthorized' };
+  const key = String(body.image_key || '');
+  const b64 = /^ljimg_\w+$/.test(key) ? cacheGetBig_(key) : null;
+  return b64 ? { ok: true, image_base64: b64 } : { ok: false, error: 'รูปหมดอายุแล้ว กรุณาอัปโหลดใหม่' };
 }
 
 function readLineJsStatus_() {
@@ -2767,7 +2796,7 @@ const OWNER_ACTIONS = {
 
 /** Shop-side actions: the device must be registered AND approved.
  *  Not listed (open on purpose): ping, getBootstrap (answers "pending" itself),
- *  registerUser, lineJsSync (own secret), the LINE customer actions (LINE ID
+ *  registerUser, lineJsSync + lineJsImage (own secret), the LINE customer actions (LINE ID
  *  token) and lineMenu (the public menu, no costs). */
 const MEMBER_GET = ['getStores', 'getInventory', 'getCouriers', 'getUser', 'getCourierEarnings',
   'getCourierEarningDetail', 'getCustomers', 'getOrders', 'getDamageReports', 'getDamagePhoto',
@@ -2793,6 +2822,7 @@ function doPost(e) {
     if (action === 'registerUser') return jsonOut_(registerUser_(ss, body));
     if (action === 'resetCourierEarnings') return jsonOut_(resetCourierEarnings_(ss, body));
     if (action === 'lineJsSync') return jsonOut_(lineJsSync_(ss, body));
+    if (action === 'lineJsImage') return jsonOut_(lineJsImage_(body));
     if (action === 'reportDamage') return jsonOut_(reportDamage_(ss, body));
     if (action === 'verifyOwnerPin') return jsonOut_(verifyOwnerPin_(ss, body));
 
