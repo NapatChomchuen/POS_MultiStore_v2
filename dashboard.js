@@ -26,6 +26,7 @@ const PERIODS = [
 const DAMAGE_REASONS = ['แตก / รั่ว', 'หมดอายุ', 'บุบ / ฉลากเสีย', 'หาย', 'อื่นๆ'];
 const LINEJS_CMD_LABEL = {
   run_now: 'โพสต์เลยตอนนี้', stop: 'หยุดรอบที่กำลังโพสต์', set_config: 'ตั้งค่าตาราง', set_text: 'แก้ข้อความโพสต์',
+  set_image: 'เพิ่ม/เปลี่ยนรูป', delete_image: 'ลบรูป',
 };
 const CMD_STATUS_LABEL = {
   pending: 'รอคอมที่ร้านรับคำสั่ง', sent: 'คอมรับคำสั่งแล้ว กำลังทำ', done: 'สำเร็จ', error: 'ไม่สำเร็จ', expired: 'หมดเวลา (คอมไม่ได้ออนไลน์)',
@@ -1000,6 +1001,7 @@ function renderLineJs() {
       return `<div class="list-item"><div class="top"><span>${esc(fmtTime(r.startedAt))} · ${r.trigger === 'manual' ? 'สั่งเอง' : 'ตามตาราง'}</span>${badge}</div><div class="meta">${esc(r.summary || '')}</div></div>`;
     }).join('') || '<div class="muted small">ยังไม่มีประวัติ</div>';
 
+    const images = (st.content && st.content.images) || [];
     const pending = pendingAutoPost();
     const shownOn = pending ? pending.enabled : !!cfg.enabled;
     body = `
@@ -1023,7 +1025,14 @@ function renderLineJs() {
       <div class="section">
         <div class="section-head"><h2>เนื้อหาที่จะโพสต์</h2></div>
         <div class="card">
-          <div class="small muted">รูป ${(st.content && st.content.images || []).length} รูป: ${esc((st.content && st.content.images || []).join(', '))}</div>
+          <div class="small muted">รูป ${images.length} รูป (โพสต์เรียงตามชื่อไฟล์)</div>
+          <div class="list">${images.map(n => `
+            <div class="list-item"><div class="top"><span style="min-width:0;overflow-wrap:anywhere">🖼 ${esc(n)}</span>
+              <span class="btn-row" style="flex-wrap:nowrap">
+                <button class="btn small" data-act="lj-image" data-id="${esc(n)}">เปลี่ยน</button>
+                <button class="btn small danger" data-act="lj-image-delete" data-id="${esc(n)}" ${images.length < 2 ? 'disabled title="ต้องมีอย่างน้อย 1 รูป"' : ''}>ลบ</button>
+              </span></div></div>`).join('')}</div>
+          <button class="btn small" style="margin-top:8px" data-act="lj-image" data-id="">➕ เพิ่มรูป</button>
           <div class="pre" style="margin-top:8px">${esc(st.content && st.content.text || '(ไม่มีข้อความ)')}</div>
         </div>
       </div>
@@ -1325,6 +1334,68 @@ function formLineJsText() {
   f => ownerAction('lineJsCommand', { cmd: 'set_text', payload: { text: f.text } }, 'ส่งคำสั่งแล้ว — คอมจะรับภายใน ~2 นาที'));
 }
 
+/** Shrinks a photo to a JPEG small enough for the relay (LINEJS_IMAGE_MAX in
+ *  Code.gs), giving up quality first and size second so menu text stays readable. */
+async function postImageBase64(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    try { await img.decode(); } catch (e) { throw new Error('เปิดไฟล์นี้เป็นรูปไม่ได้ ใช้ไฟล์ JPG หรือ PNG'); }
+    for (const maxDim of [2048, 1600, 1200]) {
+      const k = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * k));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * k));
+      const g = canvas.getContext('2d');
+      g.fillStyle = '#fff'; // JPEG has no transparency
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      g.drawImage(img, 0, 0, canvas.width, canvas.height);
+      for (const q of [0.9, 0.8, 0.7]) {
+        const b64 = canvas.toDataURL('image/jpeg', q).split(',')[1];
+        if (b64 && b64.length <= 900000) return b64;
+      }
+    }
+    throw new Error('รูปใหญ่เกินไป');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** target = the picture to replace, '' = add a new one */
+function formLineJsImage(target) {
+  let ready = null; // { base64, name }
+  openModal(target ? 'เปลี่ยนรูป' : 'เพิ่มรูป', `
+    ${target ? `<p class="small muted">แทนรูป: ${esc(target)}</p>` : ''}
+    <label class="field"><span>เลือกรูป (JPG / PNG)</span><input class="input" type="file" id="lj-file" accept="image/*"></label>
+    <img id="lj-preview" alt="ตัวอย่างรูปใหม่" hidden style="width:100%;max-height:50vh;object-fit:contain;border-radius:8px">
+    <p class="small muted">รูปใหม่จะใช้ตั้งแต่รอบโพสต์ถัดไป รูปเดิมถูกเก็บสำรองไว้</p>`,
+  async () => {
+    if (!ready) { toast('เลือกรูปก่อน'); throw new Error('no image'); }
+    await ownerAction('lineJsCommand', { cmd: 'set_image', payload: { target, name: ready.name, image_base64: ready.base64 } },
+      'ส่งรูปแล้ว — จะเปลี่ยนภายใน ~2 นาที');
+  });
+  const input = document.getElementById('lj-file');
+  const preview = document.getElementById('lj-preview');
+  const submit = document.querySelector('#modal-form [type=submit]');
+  submit.disabled = true;
+  input.addEventListener('change', async () => {
+    const file = input.files[0];
+    ready = null;
+    submit.disabled = true;
+    preview.hidden = true;
+    if (!file) return;
+    try {
+      const base64 = await postImageBase64(file);
+      if (input.files[0] !== file) return; // another file was picked meanwhile
+      ready = { base64, name: file.name };
+      preview.src = 'data:image/jpeg;base64,' + base64;
+      preview.hidden = false;
+      submit.disabled = false;
+    } catch (err) { toast(err.message || String(err)); }
+  });
+}
+
 function readHoursForm(storeId) {
   const sec = document.querySelector(`[data-hours-store="${CSS.escape(storeId)}"]`);
   return Array.from(sec.querySelectorAll('tbody tr')).map(tr => ({
@@ -1442,6 +1513,10 @@ function bindEvents() {
     else if (act === 'lj-config') formLineJsConfig();
     else if (act === 'lj-toggle') toggleAutoPost().catch(() => {});
     else if (act === 'lj-text') formLineJsText();
+    else if (act === 'lj-image') formLineJsImage(id || '');
+    else if (act === 'lj-image-delete') {
+      if (confirm(`เอารูป "${id}" ออกจากโพสต์?`)) ownerAction('lineJsCommand', { cmd: 'delete_image', payload: { name: id } }, 'ส่งคำสั่งแล้ว — จะลบภายใน ~2 นาที').catch(() => {});
+    }
     else if (act === 'force-refresh') load({ fresh: true });
     else if (act === 'reset-courier') {
       if (!confirm(`ยืนยันว่าจ่ายค่าส่งให้ "${id}" แล้ว?\nยอดค้างจ่ายจะกลับเป็น 0 (ออเดอร์เก่ายังอยู่ครบ)`)) return;
